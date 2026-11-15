@@ -1,12 +1,37 @@
-use clap::{Arg, Command};
+use clap::{Arg, ArgMatches, Command};
 use std::process::exit;
 mod commands;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = include_str!("../LICENSE");
 
-fn main() {
-    let matches = Command::new("git-helper")
+/// The `--remote NAME URL` argument that init, remote reinit and clone share.
+fn remote_arg(required: bool) -> Arg {
+    Arg::new("remote")
+        .short('r')
+        .long("remote")
+        .value_names(["NAME", "URL"])
+        .help("Add a remote to the repository. When multiple remotes are specified, an 'all' remote is automatically created. The first remote is used as the primary remote for fetching, and all remotes are added for pushing.")
+        .num_args(2)
+        .action(clap::ArgAction::Append)
+        .required(required)
+}
+
+/// The NAME/URL pairs given with `--remote`, in order.
+fn parse_remotes(matches: &ArgMatches) -> Vec<(String, String)> {
+    let Some(values) = matches.get_many::<String>("remote") else {
+        return Vec::new();
+    };
+    let values: Vec<&String> = values.collect();
+    let (pairs, _) = values.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|[name, url]| ((*name).clone(), (*url).clone()))
+        .collect()
+}
+
+fn cli() -> Command {
+    Command::new("git-helper")
         .version(VERSION)
         .about("A CLI tool to simplify Git repository management")
         .arg_required_else_help(true)
@@ -19,14 +44,27 @@ fn main() {
         .subcommand(
             Command::new("init")
                 .about("Initializes a git repository")
+                .arg(remote_arg(false)),
+        )
+        .subcommand(
+            Command::new("clone")
+                .about("Clones a repository from the first remote and sets up the rest")
+                .long_about("Clones a repository from the first remote, naming it after that remote, then adds the other remotes. When multiple remotes are specified, an 'all' remote is automatically created, as with init.")
+                .arg(remote_arg(true))
                 .arg(
-                    Arg::new("remote")
-                        .long("remote")
-                        .value_names(["NAME", "URL"])
-                        .help("Add a remote to the repository. When multiple remotes are specified, an 'all' remote is automatically created. The first remote is used as the primary remote for fetching, and all remotes are added for pushing.")
-                        .num_args(2)
-                        .action(clap::ArgAction::Append),
-                ),
+                    Arg::new("DIR")
+                        .help("Directory to clone into [default: the repository's name, from the first remote's URL]")
+                        .index(1),
+                )
+                .arg(
+                    Arg::new("GIT_ARGS")
+                        .help("Arguments passed to git clone unchanged, after --, such as --recursive or --depth 1. -o/--origin is not allowed: the first remote's name is used")
+                        .index(2)
+                        .num_args(0..)
+                        .last(true)
+                        .allow_hyphen_values(true),
+                )
+                .after_help("Examples:\n  git-helper clone -r gitea https://gitea.example.com/me/repo.git -r github git@github.com:me/repo.git\n  git-helper clone -r origin https://github.com/me/repo.git my-dir -- --recursive"),
         )
         .subcommand(
             Command::new("remote")
@@ -35,15 +73,7 @@ fn main() {
                 .subcommand(
                     Command::new("reinit")
                         .about("Reinitializes the remote configuration for an existing repository")
-                        .arg(
-                            Arg::new("remote")
-                                .long("remote")
-                                .value_names(["NAME", "URL"])
-                                .help("Add a remote to the repository. When multiple remotes are specified, an 'all' remote is automatically created. The first remote is used as the primary remote for fetching, and all remotes are added for pushing.")
-                                .num_args(2)
-                                .action(clap::ArgAction::Append)
-                                .required(true),
-                        ),
+                        .arg(remote_arg(true)),
                 ),
         )
         .subcommand(
@@ -61,7 +91,10 @@ fn main() {
                         ),
                 ),
         )
-        .get_matches();
+}
+
+fn main() {
+    let matches = cli().get_matches();
 
     if matches.get_flag("license") {
         println!("{LICENSE}");
@@ -70,47 +103,29 @@ fn main() {
 
     match matches.subcommand() {
         Some(("init", sub_matches)) => {
-            let remotes = if let Some(values) = sub_matches.get_many::<String>("remote") {
-                let values: Vec<&String> = values.collect();
-                let mut remotes = Vec::new();
+            if let Err(e) = commands::init::execute(&parse_remotes(sub_matches)) {
+                eprintln!("Error: {e}");
+                exit(1);
+            }
+        }
+        Some(("clone", sub_matches)) => {
+            let dir = sub_matches.get_one::<String>("DIR").map(String::as_str);
+            let git_args: Vec<String> = sub_matches
+                .get_many::<String>("GIT_ARGS")
+                .map(|values| values.cloned().collect())
+                .unwrap_or_default();
 
-                // Collect name-url pairs from the flattened values
-                for chunk in values.chunks(2) {
-                    if chunk.len() == 2 {
-                        remotes.push((chunk[0].clone(), chunk[1].clone()));
-                    }
-                }
-                remotes
-            } else {
-                Vec::new()
-            };
-
-            if let Err(e) = commands::init::execute(&remotes) {
+            if let Err(e) = commands::clone::execute(&parse_remotes(sub_matches), dir, &git_args) {
                 eprintln!("Error: {e}");
                 exit(1);
             }
         }
         Some(("remote", sub_matches)) => {
-            if let Some(("reinit", reinit_matches)) = sub_matches.subcommand() {
-                let remotes = if let Some(values) = reinit_matches.get_many::<String>("remote") {
-                    let values: Vec<&String> = values.collect();
-                    let mut remotes = Vec::new();
-                    
-                    // Collect name-url pairs from the flattened values
-                    for chunk in values.chunks(2) {
-                        if chunk.len() == 2 {
-                            remotes.push((chunk[0].clone(), chunk[1].clone()));
-                        }
-                    }
-                    remotes
-                } else {
-                    Vec::new()
-                };
-                
-                if let Err(e) = commands::remote::reinit::execute(&remotes) {
-                    eprintln!("Error: {e}");
-                    exit(1);
-                }
+            if let Some(("reinit", reinit_matches)) = sub_matches.subcommand()
+                && let Err(e) = commands::remote::reinit::execute(&parse_remotes(reinit_matches))
+            {
+                eprintln!("Error: {e}");
+                exit(1);
             }
         }
         Some(("submodule", sub_matches)) => {
@@ -126,5 +141,53 @@ fn main() {
         _ => {
             panic!("Unexpected command - This should not be reached due to arg_required_else_help(true)");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        cli().debug_assert();
+    }
+
+    #[test]
+    fn clone_parses_remotes_dir_and_passthrough() {
+        let matches = cli()
+            .try_get_matches_from([
+                "git-helper", "clone", "-r", "gitea", "https://g/repo.git", "--remote", "github",
+                "git@h:me/repo.git", "my-dir", "--", "--depth", "1", "--recursive",
+            ])
+            .unwrap();
+        let (name, sub) = matches.subcommand().unwrap();
+        assert_eq!(name, "clone");
+        assert_eq!(
+            parse_remotes(sub),
+            [
+                ("gitea".to_string(), "https://g/repo.git".to_string()),
+                ("github".to_string(), "git@h:me/repo.git".to_string()),
+            ]
+        );
+        assert_eq!(sub.get_one::<String>("DIR").map(String::as_str), Some("my-dir"));
+        let git_args: Vec<&String> = sub.get_many::<String>("GIT_ARGS").unwrap().collect();
+        assert_eq!(git_args, ["--depth", "1", "--recursive"]);
+    }
+
+    #[test]
+    fn short_r_works_on_init_and_reinit() {
+        let init = cli().try_get_matches_from(["git-helper", "init", "-r", "a", "x"]).unwrap();
+        assert_eq!(parse_remotes(init.subcommand().unwrap().1).len(), 1);
+        let reinit = cli()
+            .try_get_matches_from(["git-helper", "remote", "reinit", "-r", "a", "x", "-r", "b", "y"])
+            .unwrap();
+        let (_, remote) = reinit.subcommand().unwrap();
+        assert_eq!(parse_remotes(remote.subcommand().unwrap().1).len(), 2);
+    }
+
+    #[test]
+    fn clone_requires_a_remote() {
+        assert!(cli().try_get_matches_from(["git-helper", "clone", "my-dir"]).is_err());
     }
 }

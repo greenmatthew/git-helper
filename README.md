@@ -5,6 +5,7 @@ A simple CLI tool that provides convenient abstractions for common Git commands.
 ## Features
 
 - Initialize Git repositories with multiple remotes at once
+- Clone a repository and set up all of its remotes in one step
 - Automatically configure an "all" remote for pushing to multiple remotes simultaneously
 - Completely purge Git submodules with a single command
 
@@ -47,9 +48,19 @@ git-helper help
 
 ## Examples
 
-Initialize a repository with multiple remotes:
+Initialize a repository with multiple remotes (`-r` is short for `--remote`):
 ```
 git-helper init --remote origin https://github.com/username/repo.git --remote gitlab https://gitlab.com/username/repo.git
+```
+
+Clone a repository from its first remote, then add the others and an "all" remote. It clones into `repo/`, or into a directory you give after the remotes:
+```
+git-helper clone -r gitea https://gitea.example.com/username/repo.git -r github git@github.com:username/repo.git
+```
+
+Anything after `--` is passed to `git clone` unchanged. Submodules are not cloned by default, so add `--recursive` to fetch them too:
+```
+git-helper clone -r origin https://github.com/username/repo.git my-dir -- --recursive
 ```
 
 Completely remove a submodule:
