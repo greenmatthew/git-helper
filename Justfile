@@ -4,7 +4,6 @@
 name := "git-helper"
 release_binary := "target/release" / name
 install_dir := "/usr/local/bin"
-windows_cwd := `wslpath -aw $(pwd)`
 
 # Default recipe to run when just is called without arguments
 default: help
@@ -58,7 +57,7 @@ install-system: build-release
 # Install using cargo (user-level installation) to Windows
 install-windows:
     @echo "Installing {{name}} to Windows using Windows Cargo..."
-    powershell.exe -Command "cd \{{windows_cwd}}; cargo install --path ."
+    powershell.exe -Command "cd '$(wslpath -aw .)'; cargo install --path ."
 
 # Install to both WSL and Windows
 install-all: install install-windows
@@ -78,7 +77,7 @@ uninstall-system:
 
 uninstall-windows:
     @echo "Removing {{name}} from Windows..."
-    powershell.exe -Command "cd \{{windows_cwd}}; cargo uninstall {{name}}"
+    powershell.exe -Command "cd '$(wslpath -aw .)'; cargo uninstall {{name}}"
     @echo "Windows uninstallation complete!"
 
 uninstall-all: uninstall uninstall-system uninstall-windows
