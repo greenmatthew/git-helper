@@ -1,0 +1,5 @@
+# task-board's own files, never committed: the lock every change is made under, the ids
+# `tb reserve` handed out in this checkout, and a write that was cut short.
+.tb.lock
+.tb.reserved
+*.tb-tmp

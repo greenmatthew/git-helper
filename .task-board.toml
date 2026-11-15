@@ -1,0 +1,39 @@
+# task-board's config: the board's rules (tb guide config). Only format and project are
+# required; the sections below are the defaults, written out so they can be changed.
+format = 1
+requires = ">=0.25"
+project = "git-helper-rs"
+dir = "tasks"
+id_digits = 4
+
+# Who may report, be assigned or be waited on (tb guide people). Once this lists anyone, every
+# name on the board is checked against it: add each person and agent who works here.
+[people]
+matthew-green = { name = "Matthew Green", email = "greenmatthew07@gmail.com", kind = "human" }
+claude-opus-5-5 = { kind = "agent" }
+
+# The statuses, and what moving between them needs (tb guide status).
+[workflow]
+statuses = [
+  { name = "backlog", category = "todo" },
+  { name = "in-progress", category = "active", wip = 3 },
+  { name = "needs-user", category = "waiting", require = ["waiting_on"], require_section = "Waiting on you" },
+  { name = "done", category = "closed", resolutions = ["done"] },
+  { name = "rejected", category = "closed", resolutions = ["wont-do", "duplicate", "superseded", "split", "invalid", "obsolete"], require_section = "Why rejected" },
+]
+transitions = "any"
+settled = ["closed"]
+
+# Most urgent first. An unset priority sorts as the default, and shows as untriaged
+# (tb guide planning).
+[priority]
+levels = ["highest", "high", "medium", "low", "lowest"]
+default = "medium"
+
+# The queue's order, for tb ready and tb next.
+[ready]
+order = ["priority", "created", "id"]
+
+# What kind of thing a task is (tb guide types).
+[types]
+names = ["epic", "task", "bug", "spike", "decision"]
