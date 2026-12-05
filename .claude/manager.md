@@ -38,8 +38,14 @@ wins over anything here.
   <sha> 'v*'` names one annotated tag whose version is the commit's `Cargo.toml` version, past
   every earlier tag. A tag never moves. v0.2.0 (981a893) was the first.
 - **Once `.gitea/workflows/` exists, every push's CI run is checked**: Gitea's latest runs
-  (`/api/v1/repos/mgreen/git-helper-rs/actions/runs`, read with git's stored credential). A failed
-  run becomes a task before the next dispatch.
+  (`/api/v1/repos/mgreen/git-helper/actions/runs`, read with git's stored credential; the
+  repository was renamed from git-helper-rs on 2026-12-05, and the old name's API path does not
+  answer). A failed run becomes a task before the next dispatch. Poll it from a tick, in a short
+  command: **never leave a long-running Bash command (a watcher loop) running in this repository**.
+  While a sandboxed command runs, an empty read-only `.git/config.lock` sits on disk, and every git
+  config write of the owner's fails ("could not lock config file .git/config: File exists"); it
+  goes when the command ends (seen 2026-12-05 with a CI watcher, which broke the owner's
+  `git-helper remote reinit`).
 
 ## Liveness
 `[c]argo (build|test|clippy|check|fmt)|[j]ust check|[s]cripts/check|[m]akepkg`
@@ -57,8 +63,11 @@ The owner has the manager push each verified landing as it lands.
   any run.
 - **A red release run stops every tag push** until a fix has landed and a tag's run is green
   again. Commits still go out alone; their tags wait, unpushed.
-- `all` fetches from Gitea (git.matthewgreen.gg) and pushes to both Gitea and the GitHub mirror;
-  `gitea` and `github` are each alone.
+- `all` is a remote group (`remotes.all = gitea github`, since the owner's `git-helper remote
+  reinit` of 2026-12-05): `git push all ...` runs the same push to Gitea (git.matthewgreen.gg,
+  mgreen/git-helper) and then to the GitHub mirror (greenmatthew/git-helper). A group has no
+  remote-tracking refs, so what is unpushed is `git log --reverse gitea/master..master`, after a
+  `git fetch -q gitea`.
 - Inside the sandbox git prints `unable to get credential storage lock ... Read-only file system`
   after each push: the credential helper cannot rewrite its store. The push itself succeeded;
   read the `To <url>` lines.
