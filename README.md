@@ -48,6 +48,8 @@ Initialize a repository with multiple remotes (`-r` is short for `--remote`):
 git-helper init --remote origin https://github.com/username/repo.git --remote gitlab https://gitlab.com/username/repo.git
 ```
 
+In a directory that already has a `.git`, init refuses and changes nothing. To start over, add `--force`: it deletes that `.git`, and with it every commit, branch and tag, and makes a new repository. The old `.git` is deleted only once the new one is set up, so if a remote can't be added it is put back as it was. To keep the history and change only the remotes, use `remote reinit` (below).
+
 Clone a repository from its first remote, then add the others and the `all` remote group. It clones into `repo/`, or into a directory you give after the remotes:
 ```
 git-helper clone -r gitea https://gitea.example.com/username/repo.git -r github git@github.com:username/repo.git

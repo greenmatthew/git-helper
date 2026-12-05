@@ -44,7 +44,14 @@ fn cli() -> Command {
         .subcommand(
             Command::new("init")
                 .about("Initializes a git repository")
-                .arg(remote_arg(false)),
+                .long_about("Initializes a git repository in the current directory and adds the remotes given. In a directory that already has a .git, init refuses and changes nothing; --force starts over. A failed init leaves the directory as it was.")
+                .arg(remote_arg(false))
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .help("Start over in a directory that already has a .git: delete it, and with it the repository's history (every commit, branch and tag), then initialize a new repository. The old .git is deleted only once the new one is set up")
+                        .action(clap::ArgAction::SetTrue),
+                ),
         )
         .subcommand(
             Command::new("clone")
@@ -104,7 +111,9 @@ fn main() {
 
     match matches.subcommand() {
         Some(("init", sub_matches)) => {
-            if let Err(e) = commands::init::execute(&parse_remotes(sub_matches)) {
+            if let Err(e) =
+                commands::init::execute(&parse_remotes(sub_matches), sub_matches.get_flag("force"))
+            {
                 eprintln!("Error: {e}");
                 exit(1);
             }
@@ -214,6 +223,22 @@ mod tests {
             .unwrap();
         let (_, remote) = reinit.subcommand().unwrap();
         assert_eq!(parse_remotes(remote.subcommand().unwrap().1).len(), 2);
+    }
+
+    #[test]
+    fn init_starts_over_only_with_the_long_force_flag() {
+        let get_force = |args: &[&str]| {
+            let matches = cli().try_get_matches_from(args).unwrap();
+            matches.subcommand().unwrap().1.get_flag("force")
+        };
+        assert!(!get_force(&["git-helper", "init", "-r", "a", "x"]));
+        assert!(get_force(&["git-helper", "init", "--force"]));
+        // Deleting a repository's history takes the whole word.
+        assert!(
+            cli()
+                .try_get_matches_from(["git-helper", "init", "-f"])
+                .is_err()
+        );
     }
 
     #[test]

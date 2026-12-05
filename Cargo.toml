@@ -2,7 +2,7 @@
 name = "git-helper"
 # The one version number. It moves with what ships: scripts/version bump minor|patch, in the
 # commit that changes the binary or the package (.claude/manager.md, Verify).
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # Rust 1.97.1, pinned in three places that move together, in one commit: here,
 # rust-toolchain.toml, and the CI image (.gitea/workflows/check.yml, rust:1.97.1).
