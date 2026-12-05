@@ -38,17 +38,16 @@ Ship git-helper as a pacman package on the Gitea Arch registry, plus a Windows b
 
 ## Waiting on you
 
-Box 5 is the one left: how Windows installs and updates git-helper is decided *with you*, and it must work on your WSL machine, which this one is not.
+Box 5 is left: the Windows build tried once, on your work laptop. This machine runs CachyOS, with no WSL to try it on.
 
-What was built, from the manager's precedent (clipper): each release page carries `git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip` (git-helper.exe, LICENSE.txt, THIRD-PARTY-NOTICES.txt) beside the pacman package, and from WSL `just install-windows` cross-builds git-helper.exe and copies it to `%LOCALAPPDATA%\Programs\git-helper\git-helper.exe`; rerunning it at a newer checkout is the update, `just uninstall-windows` removes it. It never edits your PATH; it tells you once how to add the folder.
+On the work laptop (no WSL or build tools needed: CI builds the zip on every release):
+1. Download the newest release's zip from https://git.matthewgreen.gg/mgreen/git-helper/releases (today https://git.matthewgreen.gg/mgreen/git-helper/releases/download/v0.3.1/git-helper-0.3.1-x86_64-pc-windows-gnu.zip).
+2. Put `git-helper.exe` in `%LOCALAPPDATA%\Programs\git-helper`, and add that folder to your user PATH (Start, "Edit environment variables for your account", Path, New).
+3. In a new terminal: `where git-helper` lists only that folder (if it also lists `%USERPROFILE%\.cargo\bin\git-helper.exe`, run `cargo uninstall git-helper`), and `git-helper --version` prints the release's version.
+4. `git --version` is 2.55 or later, which `git push all` (the remote group) needs; if not, update Git for Windows.
+5. Reply "Windows works", or paste what failed. An update is the newer zip's exe over the old one: say if you want something easier (winget, Scoop, or a script that does steps 1 and 2).
 
-1. Decide: keep this route (my recommendation), or name another (a different folder, or have the script add the folder to your user PATH itself).
-2. Try it once, on WSL, in a checkout at v0.3.0 or later:
-   - `sudo pacman -S mingw-w64-gcc` and `rustup target add x86_64-pc-windows-gnu` (the cross-build's linker and target)
-   - `just install-windows`, then add the folder it names to PATH if it says to
-   - if it warns about `%USERPROFILE%\.cargo\bin\git-helper.exe`, run `cargo uninstall git-helper` in PowerShell
-   - in a new Windows terminal: `git-helper --version` should print the version
-3. Reply "Windows works" (and the route you chose), or paste what failed.
+On a WSL machine, `just install-windows` still cross-builds the exe and puts it in the same folder.
 
 ## Notes
 
