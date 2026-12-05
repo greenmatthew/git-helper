@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git push all *)"
+    ],
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git push * +*)",
+      "Bash(git push * :*)",
+      "Bash(git push --delete*)",
+      "Bash(git push * --delete*)",
+      "Bash(git push * -d *)",
+      "Bash(git push --mirror*)",
+      "Bash(git push * --mirror*)",
+      "Bash(git push --tags*)",
+      "Bash(git push * --tags*)",
+      "Bash(git push --follow-tags*)",
+      "Bash(git push * --follow-tags*)",
+      "Bash(git push --all*)",
+      "Bash(git push * --all*)",
+      "Bash(git push --prune*)",
+      "Bash(git push * --prune*)",
+      "Bash(git tag -d*)",
+      "Bash(git tag * -d*)",
+      "Bash(git tag --delete*)",
+      "Bash(git tag * --delete*)",
+      "Bash(git tag -f*)",
+      "Bash(git tag * -f*)",
+      "Bash(git tag --force*)",
+      "Bash(git tag * --force*)"
+    ],
+    "ask": [
+      "Bash(git reset --hard*)",
+      "Bash(git clean *)",
+      "Bash(git branch -D *)",
+      "Edit(.claude/settings.json)"
+    ]
+  }
+}
