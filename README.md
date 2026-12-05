@@ -6,7 +6,7 @@ A simple CLI tool that provides convenient abstractions for common Git commands.
 
 - Initialize Git repositories with multiple remotes at once
 - Clone a repository and set up all of its remotes in one step
-- Automatically configure an "all" remote for pushing to multiple remotes simultaneously
+- Automatically configure an `all` remote group, so `git push all` pushes to every remote, Git LFS objects included
 - Completely purge Git submodules with a single command
 
 ## Installation
@@ -53,7 +53,7 @@ Initialize a repository with multiple remotes (`-r` is short for `--remote`):
 git-helper init --remote origin https://github.com/username/repo.git --remote gitlab https://gitlab.com/username/repo.git
 ```
 
-Clone a repository from its first remote, then add the others and an "all" remote. It clones into `repo/`, or into a directory you give after the remotes:
+Clone a repository from its first remote, then add the others and the `all` remote group. It clones into `repo/`, or into a directory you give after the remotes:
 ```
 git-helper clone -r gitea https://gitea.example.com/username/repo.git -r github git@github.com:username/repo.git
 ```
@@ -62,6 +62,22 @@ Anything after `--` is passed to `git clone` unchanged. Submodules are not clone
 ```
 git-helper clone -r origin https://github.com/username/repo.git my-dir -- --recursive
 ```
+
+Replace a repository's remotes (and its `all` group) with new ones:
+```
+git-helper remote reinit -r gitea https://gitea.example.com/username/repo.git -r github https://github.com/username/repo.git
+```
+
+### The `all` remote group
+
+With more than one remote, git-helper writes a [remote group](https://git-scm.com/docs/git-push#_remote_groups) named `all` (`git config remotes.all "gitea github"`). `git push all master` then runs `git push gitea master` and `git push github master` in turn, and `git fetch all` fetches from each. Pushing to a group needs a recent git (2.56 has it); older ones say `'all' does not appear to be a git repository`.
+
+Older versions of git-helper made `all` a single remote with several push URLs instead. That pushed the commits everywhere but sent Git LFS objects to only one of the URLs. To fix a repository set up that way, rerun `git-helper remote reinit` with its remotes. If it has LFS files, reinit prints the `git lfs push --all <remote>` commands that upload what each remote is missing.
+
+A few things to know about groups:
+- `git push -u all master` sets the branch's upstream to the last remote in the group. Use `git push -u gitea master` to choose which remote it tracks.
+- A plain `git push` pushes only to the upstream. `remote.pushDefault` can't name a group.
+- `--atomic` can't be used with a group.
 
 Completely remove a submodule:
 ```

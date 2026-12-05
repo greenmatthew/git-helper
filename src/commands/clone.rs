@@ -1,14 +1,15 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::remotes::{add_remote, create_all_remote};
+use super::remotes::{add_remote, check_remote_names, create_all_group, describe};
 
-/// Clones from the first remote, under its name, then adds the other remotes and `all`.
+/// Clones from the first remote, under its name, then adds the other remotes and the `all` group.
 pub fn execute(remotes: &[(String, String)], dir: Option<&str>, git_args: &[String]) -> Result<(), String> {
     let Some((first_name, first_url)) = remotes.first() else {
         return Err("clone needs at least one --remote NAME URL".to_string());
     };
 
+    check_remote_names(remotes)?;
     check_passthrough(git_args)?;
 
     let dir = match dir {
@@ -38,7 +39,7 @@ pub fn execute(remotes: &[(String, String)], dir: Option<&str>, git_args: &[Stri
         .try_for_each(|(name, url)| add_remote(dir_path, name, url))
         .and_then(|()| {
             if remotes.len() > 1 {
-                create_all_remote(dir_path, remotes)
+                create_all_group(dir_path, remotes)
             } else {
                 Ok(())
             }
@@ -49,11 +50,7 @@ pub fn execute(remotes: &[(String, String)], dir: Option<&str>, git_args: &[Stri
         return Err(format!("Cloned into '{dir}', but setting up its remotes failed: {e}"));
     }
 
-    let mut names: Vec<&str> = remotes.iter().map(|(name, _)| name.as_str()).collect();
-    if remotes.len() > 1 {
-        names.push("all");
-    }
-    println!("Cloned into '{dir}' with remotes: {}", names.join(", "));
+    println!("Cloned into '{dir}' with remotes: {}", describe(remotes));
     Ok(())
 }
 

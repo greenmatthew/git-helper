@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
 
-use super::remotes::{add_remotes, run_git};
+use super::remotes::{add_remotes, check_remote_names, run_git};
 
 pub fn execute(remotes: &[(String, String)]) -> Result<(), String> {
+    check_remote_names(remotes)?;
     let current_dir = env::current_dir().map_err(|e| format!("Failed to get current directory: {e}"))?;
 
     // Delete existing .git directory if it exists

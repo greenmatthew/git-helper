@@ -11,7 +11,7 @@ fn remote_arg(required: bool) -> Arg {
         .short('r')
         .long("remote")
         .value_names(["NAME", "URL"])
-        .help("Add a remote to the repository. When multiple remotes are specified, an 'all' remote is automatically created. The first remote is used as the primary remote for fetching, and all remotes are added for pushing.")
+        .help("Add a remote to the repository. When more than one is given, a remote group named 'all' is also made (git config remotes.all), so 'git push all' and 'git fetch all' reach every remote, Git LFS objects included")
         .num_args(2)
         .action(clap::ArgAction::Append)
         .required(required)
@@ -49,7 +49,7 @@ fn cli() -> Command {
         .subcommand(
             Command::new("clone")
                 .about("Clones a repository from the first remote and sets up the rest")
-                .long_about("Clones a repository from the first remote, naming it after that remote, then adds the other remotes. When multiple remotes are specified, an 'all' remote is automatically created, as with init.")
+                .long_about("Clones a repository from the first remote, naming it after that remote, then adds the other remotes. When more than one remote is given, the 'all' remote group is made, as with init.")
                 .arg(remote_arg(true))
                 .arg(
                     Arg::new("DIR")
@@ -73,6 +73,7 @@ fn cli() -> Command {
                 .subcommand(
                     Command::new("reinit")
                         .about("Reinitializes the remote configuration for an existing repository")
+                        .long_about("Removes every remote, then adds the ones given, and the 'all' remote group when there is more than one. Rerun it on a repository set up with the old 'all' remote (one remote with several push URLs, which sent Git LFS objects to only one of them) to turn that into the group.")
                         .arg(remote_arg(true)),
                 ),
         )
