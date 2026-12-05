@@ -1,0 +1,143 @@
+# The gate on every push to master, and a release for every v* tag once its commit's gate is green
+# (task 0003): scripts/check.sh, the same file `just check` runs, then, on a tag, scripts/release
+# --upload, which gives the tag a Gitea release page holding the pacman package and the Windows
+# archive, and puts the package in the pkgs org's Arch registry, which `sudo pacman -Syu
+# git-helper` installs and upgrades it from.
+#
+# insomniac's check.yml (its task 0004), itself ripcord's, with droidctl's shape for which run
+# gates: every run does. Left out, as droidctl leaves them: insomniac's scripts/gate-here, which
+# lets a commit pushed with its tag be gated once rather than twice, and its paths-ignore for
+# board-only pushes. A commit pushed with its tag (`git push all <sha>:refs/heads/master vX.Y.Z`)
+# starts two runs at one commit, one for master and one for the tag; both run the gate, which
+# takes a minute here, and only the tag's runs `release`. Keep this workflow thin on purpose: all
+# the logic lives in scripts/check.sh and scripts/release, so a local run and CI cannot drift - a
+# gate that differs between them is not a gate.
+#
+# No `uses:` steps. Every JavaScript action needs Node inside the job container, which rules out a
+# plain image. Cloning by hand is a few lines and removes that constraint.
+#
+# The GITHUB_* variables are set by GITEA, not GitHub: Gitea Actions provides GitHub's names so
+# workflows port unchanged. GITHUB_SERVER_URL here is git.matthewgreen.gg, and GITHUB_SHA the
+# pushed commit. GitHub reads .github/workflows and ignores this directory, so the GitHub mirror
+# runs nothing.
+name: check
+
+on:
+  push:
+    branches: [master]      # the default branch here is master, not main
+    tags: ['v*']            # a release, after the gate (scripts/version tag makes the tag)
+
+# The jobs' own GITEA_TOKEN may read the code, nothing else, unless a job says more (`release`).
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # The official Rust image, PINNED to the toolchain the gate runs locally (Rust 1.97.1:
+    # rust-toolchain.toml and `rust-version` in Cargo.toml): a newer clippy brings new lints, and
+    # with -D warnings a gate on another version could pass here and fail there. Move the three
+    # together, in one commit. rust-toolchain.toml names the toolchain this image already has.
+    # Debian under it has git for the checkout, gcc for the build, and python3 (3.13) for the
+    # script tests, all standard library. No task-board is installed, so the gate's board step
+    # says it skipped (scripts/check.sh).
+    container: rust:1.97.1
+    steps:
+      # Exactly the commit this run was started for (GITHUB_SHA), not whatever its ref has
+      # become since.
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -eu
+          host="${GITHUB_SERVER_URL#https://}"
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@${host}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+
+      # The image ships rustup's minimal profile. This adds the gate's two components and the
+      # Windows target's standard library, for the gate's Windows lint, to the toolchain
+      # rust-toolchain.toml pins, and says which versions the run used.
+      - name: Toolchain
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add x86_64-pc-windows-gnu
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+          python3 --version
+
+      - name: Gate
+        run: ./scripts/check.sh
+
+  # A release, for a v* tag, after that commit's gate (scripts/release --upload): which releases
+  # keep their files, decided first; the pacman package, built from the tagged commit; the
+  # Windows archive, cross-built from it; the tag's release page, with its notes and both files;
+  # the package in the pkgs org's Arch registry; then the files of the releases outside the kept
+  # set deleted, from their pages and from the registry, every page kept. `scripts/release` with
+  # no --upload is the same build on a workstation (`just package`), with nothing sent. A rerun
+  # finds the same bytes in the registry and on the page and writes nothing new: in the tag's
+  # run, the Re-run icon beside `release` runs it alone, keeping the gate.
+  release:
+    needs: check
+    # A tag's run only. No status function, so Gitea adds `success()`: the gate must have passed
+    # in this same run.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # The gate's image, for the same reasons: the pinned toolchain, git, gcc, and python3 for
+    # scripts/arch-package, arch-registry, notices, release-archive and release-page.
+    container: rust:1.97.1
+    # The job's own token may read the code and write releases, nothing else: `contents` is
+    # Gitea's code and releases units, and a mapping starts every other scope at none. It is the
+    # token scripts/release-page writes the release pages with, and the one the checkout and the
+    # keep decision's listing of origin's tags read with. The registry takes PACKAGES_TOKEN
+    # instead.
+    permissions:
+      contents: write
+    steps:
+      # The tag is fetched as a local tag too: scripts/release refuses to upload unless the tag
+      # Cargo.toml names is exactly HEAD. And HEAD must be the commit the gate just passed
+      # (GITHUB_SHA), which it is unless the tag moved.
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -eu
+          host="${GITHUB_SERVER_URL#https://}"
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@${host}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "+${GITHUB_REF}:${GITHUB_REF}"
+          git checkout -q "${GITHUB_REF}^{commit}"
+          git log --oneline -1
+          [ "$(git rev-parse HEAD)" = "${GITHUB_SHA}" ] || {
+            echo "error: ${GITHUB_REF_NAME} is now $(git rev-parse --short HEAD), not ${GITHUB_SHA}, the commit this run's gate passed. Nothing is released." >&2
+            exit 1
+          }
+
+      # The Windows archive is cross-built (scripts/release-archive): the target's standard
+      # library, and MinGW-w64's linker, Debian's gcc-mingw-w64-x86-64, a few seconds to install.
+      - name: The Windows cross-build
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64
+          x86_64-w64-mingw32-gcc --version | head -n 1
+
+      # GITEA_TOKEN is this job's own token, for the release pages; no secret is set up for it.
+      # PACKAGES_OWNER (an Actions variable) names the private org whose Arch registry the package
+      # goes to, and PACKAGES_TOKEN (a secret, package scope, pkgs-bot's) may write it: this job's
+      # own token belongs to this repository and cannot. Both are set on the git-helper-rs
+      # repository (Settings, Actions), as droidctl's and insomniac's are on their own. Either
+      # unset reads empty, and the upload then fails naming it, after the release page.
+      - name: Build and upload
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          PACKAGES_OWNER: ${{ vars.PACKAGES_OWNER }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: |
+          set -eu
+          cargo --version
+          python3 --version
+          ./scripts/release --upload

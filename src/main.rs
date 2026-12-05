@@ -113,8 +113,10 @@ fn main() {
             let dir = sub_matches.get_one::<String>("DIR").map(String::as_str);
             let git_args: Vec<String> = sub_matches
                 .get_many::<String>("GIT_ARGS")
-                .map(|values| values.cloned().collect())
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
 
             if let Err(e) = commands::clone::execute(&parse_remotes(sub_matches), dir, &git_args) {
                 eprintln!("Error: {e}");
@@ -130,17 +132,18 @@ fn main() {
             }
         }
         Some(("submodule", sub_matches)) => {
-            if let Some(("purge", purge_matches)) = sub_matches.subcommand() {
-                if let Some(path) = purge_matches.get_one::<String>("PATH") {
-                    if let Err(e) = commands::submodule::purge(path) {
-                        eprintln!("Error: {e}");
-                        exit(1);
-                    }
-                }
+            if let Some(("purge", purge_matches)) = sub_matches.subcommand()
+                && let Some(path) = purge_matches.get_one::<String>("PATH")
+                && let Err(e) = commands::submodule::purge(path)
+            {
+                eprintln!("Error: {e}");
+                exit(1);
             }
         }
         _ => {
-            panic!("Unexpected command - This should not be reached due to arg_required_else_help(true)");
+            panic!(
+                "Unexpected command - This should not be reached due to arg_required_else_help(true)"
+            );
         }
     }
 }
@@ -158,8 +161,19 @@ mod tests {
     fn clone_parses_remotes_dir_and_passthrough() {
         let matches = cli()
             .try_get_matches_from([
-                "git-helper", "clone", "-r", "gitea", "https://g/repo.git", "--remote", "github",
-                "git@h:me/repo.git", "my-dir", "--", "--depth", "1", "--recursive",
+                "git-helper",
+                "clone",
+                "-r",
+                "gitea",
+                "https://g/repo.git",
+                "--remote",
+                "github",
+                "git@h:me/repo.git",
+                "my-dir",
+                "--",
+                "--depth",
+                "1",
+                "--recursive",
             ])
             .unwrap();
         let (name, sub) = matches.subcommand().unwrap();
@@ -171,17 +185,32 @@ mod tests {
                 ("github".to_string(), "git@h:me/repo.git".to_string()),
             ]
         );
-        assert_eq!(sub.get_one::<String>("DIR").map(String::as_str), Some("my-dir"));
+        assert_eq!(
+            sub.get_one::<String>("DIR").map(String::as_str),
+            Some("my-dir")
+        );
         let git_args: Vec<&String> = sub.get_many::<String>("GIT_ARGS").unwrap().collect();
         assert_eq!(git_args, ["--depth", "1", "--recursive"]);
     }
 
     #[test]
     fn short_r_works_on_init_and_reinit() {
-        let init = cli().try_get_matches_from(["git-helper", "init", "-r", "a", "x"]).unwrap();
+        let init = cli()
+            .try_get_matches_from(["git-helper", "init", "-r", "a", "x"])
+            .unwrap();
         assert_eq!(parse_remotes(init.subcommand().unwrap().1).len(), 1);
         let reinit = cli()
-            .try_get_matches_from(["git-helper", "remote", "reinit", "-r", "a", "x", "-r", "b", "y"])
+            .try_get_matches_from([
+                "git-helper",
+                "remote",
+                "reinit",
+                "-r",
+                "a",
+                "x",
+                "-r",
+                "b",
+                "y",
+            ])
             .unwrap();
         let (_, remote) = reinit.subcommand().unwrap();
         assert_eq!(parse_remotes(remote.subcommand().unwrap().1).len(), 2);
@@ -189,6 +218,10 @@ mod tests {
 
     #[test]
     fn clone_requires_a_remote() {
-        assert!(cli().try_get_matches_from(["git-helper", "clone", "my-dir"]).is_err());
+        assert!(
+            cli()
+                .try_get_matches_from(["git-helper", "clone", "my-dir"])
+                .is_err()
+        );
     }
 }

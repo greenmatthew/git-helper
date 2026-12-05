@@ -1,0 +1,16 @@
+# The toolchain every cargo command in this checkout runs, whatever rustup's `stable` is on the
+# machine (here it has moved past 1.97). A newer clippy brings new pedantic lints, and the gate's
+# -D warnings makes them errors, so a floating toolchain breaks the gate with no code change.
+#
+# Rust 1.97.1, the newest a sibling pinned (insomniac's and ripcord's, whose CI image is proven).
+# Pinned in three places that move together, in one commit: this file, `rust-version` in
+# Cargo.toml, and the CI image (.gitea/workflows/check.yml, rust:1.97.1). Bump on purpose: raise
+# all three, run `just check`, fix what the new lints find.
+#
+# The Windows build's target, x86_64-pc-windows-gnu, is not listed here: the gate and
+# scripts/release-archive say `rustup target add x86_64-pc-windows-gnu` when it is missing, and
+# the CI jobs add it themselves.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

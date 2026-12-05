@@ -1,84 +1,54 @@
-# Justfile for git-helper-rs
+# git-helper - task runner.
+#
+#   just                    list everything
+#   just check              the gate: format, board, lint (Linux and Windows), tests, script tests
+#   just package            build the pacman package and the Windows archive, as a release does,
+#                           sending nothing
+#   just install-windows    from WSL: build git-helper.exe and put it where Windows runs it from
+#
+# On Linux, git-helper is installed and upgraded by pacman, from the pkgs registry a v* tag's
+# release job puts it in: `sudo pacman -Syu git-helper` (README.md, Installation). Nothing here
+# runs `cargo install` any more (task 0003).
+#
+# `just` holds verbs; anything with control flow in it lives in scripts/, not in a recipe.
+# `just --list` shows the last comment line above a recipe, so a recipe's summary goes last.
+# `positional-arguments` is on so a recipe can hand its arguments on as "$@" with their quoting
+# intact.
 
-# Define variables
-name := "git-helper"
-release_binary := "target/release" / name
-install_dir := "/usr/local/bin"
+set positional-arguments
 
-# Default recipe to run when just is called without arguments
-default: help
+_default:
+    @just --list
 
-# Display available commands and their descriptions
-help:
-    just -l
-
-# Check code without building
+# The gate: everything that must pass before a task is closed as done. CI runs the same script.
 check:
-    cargo check
+    @./scripts/check.sh
 
-# Build the project in debug mode
+# Build the binary (debug) into target/debug/.
 build:
-    cargo build
+    cargo build --locked
 
-# Build the project in release mode
-build-release:
-    cargo build --release
+# Run git-helper from source: `just run clone -r origin URL`.
+run *ARGS:
+    @cargo run --quiet --locked -- "$@"
 
-# Run the binary in debug mode
-run:
-    cargo run
-
-# Run the binary in release mode
-run-release:
-    cargo run --release
-
-# Clean the build artifacts
-clean:
-    cargo clean
-
-# Run tests
+# The tests alone (the gate runs them too).
 test:
-    cargo test
+    cargo test --locked
 
-# Run clippy with pedantic lints
-clippy:
-    cargo clippy -- -W clippy::pedantic
+# Format the code in place (`just check` only reports).
+fmt:
+    cargo fmt --all
 
-# Install using cargo (user-level installation)
-install:
-    cargo install --path .
+# Into target/arch and target/dist; without MinGW-w64's linker, the package alone, saying so.
+# The pacman package, the Windows archive and the page's notes, as a release builds them, sending nothing.
+package:
+    @./scripts/release
 
-# Install the binary to system-wide location (requires sudo)
-install-system: build-release
-    @echo "Installing {{name}} to {{install_dir}}"
-    @sudo cp {{release_binary}} {{install_dir}}
-    @echo "Installation complete!"
-
-# Install using cargo (user-level installation) to Windows
+# From WSL: cross-build git-helper.exe and copy it to %LOCALAPPDATA%\Programs\git-helper; rerun to update.
 install-windows:
-    @echo "Installing {{name}} to Windows using Windows Cargo..."
-    powershell.exe -Command "cd '$(wslpath -aw .)'; cargo install --path ."
+    @./scripts/install-windows
 
-# Install to both WSL and Windows
-install-all: install install-windows
-    @echo "Installed to both WSL and Windows environments!"
-
-# Uninstall the application from cargo bin directory
-uninstall:
-    @echo "Removing {{name}} from cargo bin directory"
-    cargo uninstall {{name}}
-    @echo "Uninstallation complete!"
-
-# Uninstall the application from system-wide location (requires sudo)
-uninstall-system:
-    @echo "Removing {{name}} from {{install_dir}}"
-    @sudo rm -f {{install_dir}}/{{name}}
-    @echo "Uninstallation complete!"
-
+# From WSL: delete the git-helper.exe install-windows put on Windows.
 uninstall-windows:
-    @echo "Removing {{name}} from Windows..."
-    powershell.exe -Command "cd '$(wslpath -aw .)'; cargo uninstall {{name}}"
-    @echo "Windows uninstallation complete!"
-
-uninstall-all: uninstall uninstall-system uninstall-windows
-    @echo "Uninstalled from both WSL and Windows environments!"
+    @./scripts/install-windows --uninstall

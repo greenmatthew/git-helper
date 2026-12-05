@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# A release (task 0003): git-helper's pacman package and its Windows archive, with --upload the
+# tag's Gitea release page holding both, and the package in the pkgs organization's Arch registry,
+# which `sudo pacman -Syu git-helper` installs and upgrades it from.
+#
+#   scripts/release            build the package into target/arch, and the Windows archive and
+#                              the page's notes into target/dist; nothing uploaded
+#   scripts/release --upload   the same, then the release page, the registry, and the files of
+#                              the releases outside the kept set deleted: what
+#                              .gitea/workflows/check.yml's release job runs in a v* tag's run,
+#                              once that commit's gate is green
+#
+#   0. Whether the Windows build can be made here (scripts/release-archive --check): the
+#      x86_64-pc-windows-gnu target and MinGW-w64's linker. Without them, a run with no --upload
+#      builds the package alone and says what to install for the rest; with --upload it is
+#      refused, nothing built or uploaded, since a release page carries both.
+#   1. Which commit, and which releases keep their files. With --upload, the tag v<version>
+#      (scripts/version) must be HEAD and the tree clean, so the registry's git-helper 0.3.0 and
+#      the v0.3.0 page's files are the build of the commit tagged v0.3.0 and nothing else. Then
+#      which releases keep their files is decided (scripts/release-page keep), by version number
+#      alone, with Otter's rule (scripts/lib/release_versions.py): every release of the newest
+#      minor version, the newest release of each of the 5 minor versions before it, and the last
+#      release of every older major, forever. It counts every tag origin has and every page, so
+#      the order release jobs finish in never changes what is kept. A tag outside that set would
+#      lose its files at once, and is skipped: a warning, nothing built or uploaded, and exit 0,
+#      since a newer release coming first -- a tag's job run late, or re-run -- is the rule
+#      working, and a failed job would email the owner about it. A run that cannot list the tags
+#      or the pages is refused and fails, with nothing built or uploaded either. The decision goes
+#      to target/release-keep.json, which 7 and 8 act on.
+#   2. The package (scripts/arch-package): `cargo build --release --locked`, then
+#      git-helper-X.Y.Z-1-x86_64.pkg.tar.gz in target/arch, with git-helper's LICENSE and the
+#      crates' notices, every entry dated the commit's time, so a rerun at the tag makes the same
+#      bytes.
+#   3. The Windows archive (scripts/release-archive): `cargo build --release --locked --target
+#      x86_64-pc-windows-gnu`, then git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip in target/dist,
+#      holding git-helper.exe, LICENSE.txt and the crates' notices. The same bytes on a rerun, as
+#      the package's are.
+#   4. The notes (scripts/release-page notes), read from HEAD, never the working tree: the
+#      commit's subject, its task's Goal, the version and commit, and each file with its size and
+#      SHA-256, each paragraph one line, in target/dist/notes.md.
+#   5. With --upload, the page (scripts/release-page publish): made or found, the package and the
+#      archive put on it and its notes written. A rerun finds it as it left it and writes nothing.
+#   6. With --upload, the registry (scripts/arch-registry): PUT with PACKAGES_TOKEN into the Arch
+#      registry of the org PACKAGES_OWNER names, once that owner is checked to be a private
+#      organization. A rerun finds the same bytes there and passes; a missing setting fails
+#      naming it, and where in Gitea to set it. 8 deletes with the same token.
+#   7. With --upload, the older pages' files (scripts/release-page prune): each page of a release
+#      outside the kept set loses its files, never the page, and says so once in its notes.
+#   8. With --upload, the registry's older versions (scripts/arch-registry --prune): the package
+#      versions of the releases outside the kept set, and only those with a release tag, deleted
+#      once 6 has put this release's package in; never the newest the registry holds, the one
+#      pacman installs. A rerun of 7 or 8 finds nothing left and writes nothing.
+#
+# A failure in 5 to 8 is said where it happens; the steps after it still run, and the job then
+# fails, saying which step failed and that the rest ran. A failure in 6 skips 8.
+#
+# Upload needs GITEA_TOKEN (the job's own token, which check.yml gives `contents: write`) for 1, 5
+# and 7, and PACKAGES_OWNER (an Actions variable) and PACKAGES_TOKEN (a secret) for 6 and 8: the
+# job's own token belongs to mgreen/git-helper-rs and cannot write the org's packages. Outside CI,
+# GITEA_URL and GITEA_REPO too (Gitea Actions sets GITHUB_SERVER_URL and GITHUB_REPOSITORY, which
+# the scripts read), and 1 reads the tags of the remote named origin.
+#
+# Re-run a failed release alone: the tag's run in Gitea's Actions page, the Re-run icon beside
+# `release` in its list of jobs. The gate's result is kept, and the build makes the same bytes.
+#
+# Copied from insomniac's scripts/release (its task 0004), itself ripcord's (its tasks 18, 39, 40
+# and 77), itself modelled on Clipper's scripts/release.sh. Changed here: the page carries the
+# package itself and a Windows archive (step 3, Clipper's two-archive page), not a Linux archive
+# repacked from the package, and no step refuses a public repository: the builds carry their
+# notices (scripts/release-page, Public). Tested whole, against a fake Gitea and a stand-in build,
+# by scripts/tests/test_release.py.
+set -euo pipefail
+
+# Each line as it is written, so a script's error sits where it happened in the job's log.
+export PYTHONUNBUFFERED=1
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+die() {
+    printf '%s\n' "$@" >&2
+    exit 1
+}
+
+# What scripts/release-page exits with when it refuses (keep's TooOld): tb's 3, never argparse's 2.
+REFUSED=3
+
+upload=0
+case "${1:-}" in
+    '') ;;
+    --upload) upload=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { usage >&2; exit 2; }
+
+version="$(./scripts/version)"
+tag="v${version}"
+out="target/arch"
+package="${out}/git-helper-${version}-1-x86_64.pkg.tar.gz"
+dist="target/dist"
+archive="${dist}/git-helper-${version}-x86_64-pc-windows-gnu.zip"
+notes="${dist}/notes.md"
+keep="target/release-keep.json"
+
+# --- 0. whether the Windows build can be made here ------------------------------------------
+windows=1
+if ! lacking="$(./scripts/release-archive --check 2>&1)"; then
+    [ "$upload" -eq 0 ] \
+        || die "error: the Windows archive cannot be built here, and a release page carries it:" \
+               "$lacking" "Nothing was built or uploaded."
+    windows=0
+fi
+
+# --- 1. which commit -----------------------------------------------------------------------
+if [ "$upload" -eq 1 ]; then
+    tagged="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" || true)"
+    [ -n "$tagged" ] \
+        || die "error: there is no tag ${tag}, which is what Cargo.toml says this commit is." \
+               "       scripts/version tag makes it, on the commit that moved the version, in the" \
+               "       landing that ships it. Nothing was built or uploaded."
+    [ "$tagged" = "$(git rev-parse HEAD)" ] \
+        || die "error: ${tag} is $(git rev-parse --short "$tagged"), not HEAD ($(git rev-parse --short HEAD))." \
+               "       Nothing was built or uploaded."
+    dirty="$(git status --porcelain)"
+    [ -z "$dirty" ] \
+        || die "error: uncommitted changes, so this would not be ${tag}. Nothing was built or uploaded:" \
+               "$dirty"
+
+    echo "==> Which releases keep their files once ${tag} is out: decided first, by version"
+    rm -f "$keep"
+    decided=0
+    ./scripts/release-page keep --tag "$tag" --out "$keep" || decided=$?
+    if [ "$decided" -eq "$REFUSED" ]; then
+        printf '%s\n' "" \
+            "warning: ${tag} is skipped (above): released, it would lose its files at once." \
+            "         Nothing was built or uploaded, and the job passes: a newer release came first," \
+            "         and keeping the newer one's files is the rule working, not a failure." >&2
+        exit 0
+    elif [ "$decided" -ne 0 ]; then
+        die "" "error: which releases keep their files could not be decided (above), so nothing" \
+            "       was built or uploaded. Re-run the release job once Gitea and origin answer."
+    fi
+    echo ""
+fi
+
+# --- 2. the package ------------------------------------------------------------------------
+echo "==> The ${tag} pacman package"
+./scripts/arch-package --out "$out"
+[ -f "$package" ] || die "error: scripts/arch-package did not write ${package}."
+
+# --- 3. the Windows archive ----------------------------------------------------------------
+echo ""
+rm -rf "$dist"
+files=("$package")
+if [ "$windows" -eq 1 ]; then
+    echo "==> The ${tag} Windows archive, cross-built"
+    ./scripts/release-archive --out "$dist"
+    [ -f "$archive" ] || die "error: scripts/release-archive did not write ${archive}."
+    files+=("$archive")
+else
+    echo "==> The ${tag} Windows archive: not built, since this machine cannot build it:"
+    printf '    %s\n' "$lacking"
+fi
+
+# --- 4. the notes --------------------------------------------------------------------------
+echo ""
+echo "==> The ${tag} release page's notes"
+mkdir -p "$dist"
+./scripts/release-page notes --tag "$tag" --out "$notes" "${files[@]}"
+
+if [ "$upload" -eq 0 ]; then
+    echo ""
+    if [ "$windows" -eq 1 ]; then
+        echo "OK. ${tag}'s pacman package is ${package}, its Windows archive ${archive} and its"
+        echo "page's notes ${notes}; nothing was uploaded (--upload does that)."
+    else
+        echo "OK. ${tag}'s pacman package is ${package} and its page's notes ${notes}; the Windows"
+        echo "archive was not built (above), and nothing was uploaded (--upload does that)."
+    fi
+    exit 0
+fi
+
+# --- 5. the page ---------------------------------------------------------------------------
+echo ""
+echo "==> The ${tag} release page"
+page=0
+./scripts/release-page publish --tag "$tag" "${files[@]}" || page=$?
+
+# --- 6. the registry -----------------------------------------------------------------------
+echo ""
+echo "==> The ${tag} pacman package: into the private org's Arch registry"
+registry=0
+./scripts/arch-registry --file "$package" || registry=$?
+
+# --- 7. the older pages' files -------------------------------------------------------------
+echo ""
+echo "==> The files of the releases outside the kept set: off their pages, every page kept"
+pruned=0
+./scripts/release-page prune --keep "$keep" || pruned=$?
+
+# --- 8. the registry's older versions ------------------------------------------------------
+echo ""
+echo "==> The pacman package versions of the releases outside the kept set: out of the registry"
+versions=0
+if [ "$registry" -ne 0 ]; then
+    echo "    Not pruned: ${tag}'s package is not in the registry (above), and the registry is"
+    echo "    pruned only once it is."
+else
+    ./scripts/arch-registry --prune "$keep" || versions=$?
+fi
+
+if [ "$page" -ne 0 ] || [ "$registry" -ne 0 ] || [ "$pruned" -ne 0 ] || [ "$versions" -ne 0 ]; then
+    said=()
+    if [ "$page" -ne 0 ]; then
+        said+=("error: the ${tag} release page failed: scripts/release-page says above which part.")
+    else
+        said+=("The ${tag} release page holds its notes, ${package##*/} and ${archive##*/}.")
+    fi
+    if [ "$registry" -ne 0 ]; then
+        said+=("error: step 6 failed: ${tag}'s pacman package is not in the Arch registry (above).")
+    else
+        said+=("Step 6 ran: ${tag}'s pacman package is in the Arch registry.")
+    fi
+    if [ "$pruned" -ne 0 ]; then
+        said+=("error: step 7, deleting the files of the releases outside the kept set from their"
+            "       pages, did not all go (above); the next tag's job tries them again.")
+    else
+        said+=("Step 7 ran: no page outside the kept set holds a file.")
+    fi
+    if [ "$versions" -ne 0 ]; then
+        said+=("error: step 8, deleting the package versions of the releases outside the kept set"
+            "       from the registry, did not all go (above); the next tag's job tries again.")
+    elif [ "$registry" -eq 0 ]; then
+        said+=("Step 8 ran: the registry's versions of the releases outside the kept set are out"
+            "       of it, as said above.")
+    fi
+    die "" "${said[@]}" \
+        "Fix what is named, then re-run the release job alone (the Re-run icon beside \`release\`" \
+        "in the tag's run): the build makes the same bytes, and what is done already is left."
+fi
+echo ""
+echo "OK. ${tag}'s release page holds its notes, ${package##*/} and ${archive##*/}; the pacman"
+echo "package is in the Arch registry, which sudo pacman -Syu git-helper installs and upgrades it"
+echo "from; and the releases outside the kept set have lost their files, from their pages and the"
+echo "registry, every page kept."

@@ -1,7 +1,24 @@
 [package]
 name = "git-helper"
-version = "0.2.0"
+# The one version number. It moves with what ships: scripts/version bump minor|patch, in the
+# commit that changes the binary or the package (.claude/manager.md, Verify).
+version = "0.3.0"
 edition = "2024"
+# Rust 1.97.1, pinned in three places that move together, in one commit: here,
+# rust-toolchain.toml, and the CI image (.gitea/workflows/check.yml, rust:1.97.1).
+rust-version = "1.97.1"
+# LICENSE: MIT, with clap's notice. The pacman package (scripts/arch-package) carries it, and
+# says so in its .PKGINFO.
+license = "MIT"
+publish = false
 
 [dependencies]
 clap = { version = "4.5.37", features = ["derive"] }
+
+# The gate runs clippy with -D warnings, so every `warn` here fails `just check`. An `allow` goes
+# where it is needed, on the item, with a comment saying why; never a blanket one here.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

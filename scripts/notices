@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""The notices of the crates compiled into git-helper for one target (task 0003).
+
+    scripts/notices --target TRIPLE [--out FILE]
+
+Writes THIRD-PARTY-NOTICES.txt (to --out, else standard output) for git-helper built for TRIPLE:
+x86_64-unknown-linux-gnu for the pacman package (scripts/arch-package), x86_64-pc-windows-gnu
+for the Windows archive (scripts/release-archive). Each carries it beside git-helper's own
+LICENSE.
+
+**Why.** git-helper-rs is a public repository, so its release pages are public, and every build
+they carry holds the crates compiled into it (clap and the crates under it). Their licences (MIT,
+and Apache-2.0 offered beside it) ask every copy to carry their notices. insomniac's and
+ripcord's release pages, whose scripts these are copied from, refuse a repository anyone can read
+for want of them; here the builds carry them instead (Clipper's THIRD-PARTY-NOTICES.txt, its task
+62, is the precedent).
+
+**Which crates**: every package `cargo metadata --filter-platform TRIPLE` resolves that git-helper
+reaches by normal dependencies, not git-helper itself. A build dependency (`kind: build`) and a
+proc-macro crate (clap_derive, syn, quote, ...) run in the compiler and are not in the binary, and
+neither is anything reached only through one, so none of them is listed. A crate whose Cargo.toml
+offers a choice (`MIT OR Apache-2.0`) is listed with the expression as written.
+
+**Which texts**: every licence file a crate ships at its root (LICENSE*, LICENCE*, COPYING*,
+NOTICE*, COPYRIGHT*, UNLICENSE*, and its Cargo.toml's `license-file`), each text once, after the
+names of the crates that ship that same text, in the order the crates are listed. A crate that
+ships none is an error, naming it: its notice would be missing, so nothing is written.
+
+**The same bytes every time** at one Cargo.lock: the crates are sorted by name and version, line
+endings are made \\n, and nothing depends on the machine but the crates' own files, which come
+from crates.io unchanged.
+
+Needs cargo, and the crates downloaded (`cargo metadata` fetches them; after a build they are
+there). Standard library only. Tested by scripts/tests/test_notices.py, against this checkout's
+own Cargo.lock for both targets, and against stand-in metadata.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+NAME = "git-helper"
+FILE_NAME = "THIRD-PARTY-NOTICES.txt"
+
+# The targets the release builds for: the pacman package's, and the Windows archive's.
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu")
+
+# A licence file's name, at the crate's root, any case.
+LICENSE_FILE = re.compile(r"\A(?:LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)", re.I)
+
+RULE = "=" * 79
+
+
+@dataclass(frozen=True)
+class Crate:
+    name: str
+    version: str
+    license: str  # the SPDX expression its Cargo.toml names, as written
+    repository: str
+    texts: tuple[tuple[str, str], ...]  # (file name, its text), sorted by file name
+
+
+def text_of(path: Path) -> str:
+    """A licence file's text, with \\n line endings and no trailing spaces or blank lines."""
+    raw = path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in raw.split("\n")).strip("\n")
+
+
+def licence_files(package: dict) -> list[Path]:
+    """The licence files PACKAGE (an entry of cargo metadata's `packages`) ships at its root."""
+    folder = Path(package["manifest_path"]).parent
+    found = {path for path in folder.iterdir() if path.is_file() and LICENSE_FILE.match(path.name)}
+    if package.get("license_file"):
+        named = folder / package["license_file"]
+        if named.is_file():
+            found.add(named)
+    return sorted(found, key=lambda path: path.name)
+
+
+def is_proc_macro(package: dict) -> bool:
+    return any("proc-macro" in target.get("kind", []) for target in package.get("targets", []))
+
+
+def linked(metadata: dict) -> list[dict]:
+    """The packages compiled into the root package's binary (the module's docstring, Which
+    crates), sorted by name and version; the root itself is not among them."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    root = metadata["resolve"]["root"]
+    if root is None:
+        raise ValueError("cargo metadata names no root package: run it in git-helper's checkout")
+    seen, todo = {root}, [root]
+    while todo:
+        for dep in nodes[todo.pop()].get("deps", []):
+            normal = any(kind.get("kind") is None for kind in dep.get("dep_kinds", []))
+            if not normal or dep["pkg"] in seen or is_proc_macro(packages[dep["pkg"]]):
+                continue
+            seen.add(dep["pkg"])
+            todo.append(dep["pkg"])
+    seen.discard(root)
+    return sorted((packages[pkg] for pkg in seen),
+                  key=lambda package: (package["name"], package["version"]))
+
+
+def crates(metadata: dict) -> list[Crate]:
+    """Each linked package with its licence texts; raises ValueError naming a crate that ships no
+    licence file, or names no licence."""
+    found = []
+    for package in linked(metadata):
+        label = f"{package['name']} {package['version']}"
+        files = licence_files(package)
+        if not files:
+            raise ValueError(f"{label} ships no licence file, so its notice cannot be written: "
+                             "add it by hand, or choose another crate")
+        if not package.get("license"):
+            raise ValueError(f"{label}'s Cargo.toml names no licence")
+        found.append(Crate(package["name"], package["version"], package["license"],
+                           package.get("repository") or "",
+                           tuple((path.name, text_of(path)) for path in files)))
+    return found
+
+
+def render(version: str, target: str, listed: list[Crate]) -> str:
+    """THIRD-PARTY-NOTICES.txt for git-helper VERSION built for TARGET with the crates LISTED."""
+    out = [
+        f"Third-party notices for {NAME} {version}, built for {target}",
+        "",
+        f"{NAME} is under the MIT licence: its LICENSE, beside this file. It is built with these",
+        "crates, from crates.io, each under the licence its Cargo.toml names (where it offers a",
+        "choice, \"OR\", either applies). Each licence file the crates ship follows, once, after",
+        "the crates that ship that same text.",
+        "",
+    ]
+    width = max((len(f"{c.name} {c.version}") for c in listed), default=0)
+    licences = max((len(c.license) for c in listed), default=0)
+    for crate in listed:
+        out.append(f"  {f'{crate.name} {crate.version}':<{width}}  {crate.license:<{licences}}  "
+                   f"{crate.repository}".rstrip())
+    groups: dict[str, list[str]] = {}
+    for crate in listed:
+        for file_name, text in crate.texts:
+            groups.setdefault(text, []).append(f"{file_name} of {crate.name} {crate.version}")
+    for text, shipped in groups.items():
+        out += ["", RULE, *wrapped("; ".join(shipped)), RULE, "", text]
+    return "\n".join(out) + "\n"
+
+
+def wrapped(line: str, width: int = 79) -> list[str]:
+    """LINE broken at spaces into lines of at most WIDTH, where it can be."""
+    lines, current = [], ""
+    for word in line.split(" "):
+        if current and len(current) + 1 + len(word) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}" if current else word
+    return [*lines, current] if current else lines
+
+
+def metadata(target: str, root: Path = ROOT) -> dict:
+    """`cargo metadata` for TARGET, the lock as committed; exits naming it when it fails."""
+    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform",
+               target]
+    done = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        sys.exit(f"error: {' '.join(command)} exited {done.returncode}: {done.stderr[-2000:]}")
+    return json.loads(done.stdout)
+
+
+def notices(target: str, root: Path = ROOT) -> str:
+    """The notices of git-helper, at ROOT's Cargo.toml version, built for TARGET."""
+    found = metadata(target, root)
+    root_id = found["resolve"]["root"]
+    version = next(p["version"] for p in found["packages"] if p["id"] == root_id)
+    return render(version, target, crates(found))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--target", required=True, choices=TARGETS,
+                        help="the target the build is for")
+    parser.add_argument("--out", type=Path, help="the file to write (default: standard output)")
+    args = parser.parse_args()
+    try:
+        text = notices(args.target)
+    except (OSError, ValueError) as problem:
+        sys.exit(f"error: {problem}")
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+        print(f"    {args.out}: the notices of the crates in the {args.target} build")
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()

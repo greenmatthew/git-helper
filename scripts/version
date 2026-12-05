@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# git-helper's one version number (.claude/manager.md, Verify: a commit that changes the binary or
+# the package bumps the version): print it, move it, tag the commit that moved it.
+#
+#   scripts/version              print the version, e.g. 0.3.0
+#   scripts/version bump KIND    KIND is minor, patch or major: rewrite the version
+#   scripts/version tag          annotate the commit that moved the version to this one as
+#                                v<version>; a pushed v* tag is a release
+#
+# The number lives in Cargo.toml's [package] version, and Cargo.lock repeats it in git-helper's
+# entry; a bump rewrites both, so the release job's `cargo build --release --locked` finds them
+# agreeing. `git-helper --version` and the pacman package (scripts/arch-package) read it from
+# there. A fix bumps the patch, new behaviour the minor, and a commit that ships nothing (the
+# board, docs, tests or the gate's scripts alone) bumps nothing. It stays 0.x until 1.0: 1.0.0 is
+# the owner's call, and no agent or manager run bumps major on its own.
+#
+# The order for a commit that ships: `scripts/version bump minor|patch`, commit Cargo.toml and
+# Cargo.lock WITH the change, in the task's one commit, then `scripts/version tag`. Every commit
+# that ships carries its tag, made by the agent that made the commit, in the same landing (the
+# owner, 2026-12-05: "you should basically always push and always push tags with the commits").
+# `tag` tags the commit that moved the version to what Cargo.toml says now, wherever HEAD has got
+# to since, so a [board] commit after it never stands in the way. Nothing here pushes: `tag`
+# prints the one push that sends the commit with its own tag, or the tag alone when master has
+# the commit.
+#
+# Copied from insomniac's scripts/version (its task 0004), itself droidctl's, overseer's and
+# ripcord's (its decision 16), for one crate rather than a workspace: the version is [package]'s,
+# as ripcord's is. ripcord's is modelled on Clipper's scripts/version.sh; the guards are theirs:
+# one bump per commit, no leading zeros, and a tag only ever past every tag before it. Tested by
+# scripts/tests/test_version.py.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+MANIFEST="Cargo.toml"
+LOCK="Cargo.lock"
+# The crate whose Cargo.lock entry carries the version.
+CRATES=(git-helper)
+# Where master is pushed: the remote group that pushes to Gitea and GitHub (.claude/manager.md,
+# Push).
+REMOTE="all"
+# What ships: the code, the lock, the licence texts the builds carry, and the package's and the
+# Windows archive's own make-up. `tag` warns of a commit after the version moved that changed one
+# of these. A task that adds a file the package installs adds its path here too.
+SHIPS=(src Cargo.lock LICENSE scripts/arch-package scripts/release-archive scripts/notices)
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+die() { printf '%s\n' "$@" >&2; exit 1; }
+
+# The value of each `version = "..."` line of Cargo.toml's [package] table, read from stdin, one
+# per line. A version that is not a plain quoted string is printed as written, for
+# valid() to refuse.
+manifest_versions() {
+    awk '
+        /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
+        in_package && /^[[:space:]]*version[[:space:]]*=/ {
+            value = $0
+            sub(/^[[:space:]]*version[[:space:]]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]*(#.*)?$/, "", value)
+            if (value ~ /^"[^"]*"$/) value = substr(value, 2, length(value) - 2)
+            print value
+        }'
+}
+
+# The version of crate $1's entry in Cargo.lock, read from stdin: the line after its name.
+lock_version() {
+    awk -v name="$1" '
+        $0 == "name = \"" name "\"" { found = 1; next }
+        found { if ($0 ~ /^version = "[^"]*"$/) print substr($0, 12, length($0) - 12); found = 0 }'
+}
+
+# MAJOR.MINOR.PATCH and nothing else: no prerelease label (pacman's pkgver can hold no hyphen),
+# no "v", and no leading zeros, which bash arithmetic would read as octal (08 is an error, 010 is
+# 8).
+valid() { [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
+
+# Whether version $1 comes after version $2, part by part.
+after() {
+    local a1 a2 a3 b1 b2 b3
+    IFS=. read -r a1 a2 a3 <<< "$1"
+    IFS=. read -r b1 b2 b3 <<< "$2"
+    if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return; fi
+    if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return; fi
+    [ "$a3" -gt "$b3" ]
+}
+
+current() {
+    local found count
+    [ -f "$MANIFEST" ] || die "error: no $MANIFEST here; the version lives in it."
+    count=$(manifest_versions < "$MANIFEST" | wc -l)
+    found=$(manifest_versions < "$MANIFEST")
+    [ "$count" -eq 1 ] \
+        || die "error: $MANIFEST's [package] has $count version lines; the version lives in exactly one."
+    valid "$found" \
+        || die "error: $MANIFEST's version is '$found', not MAJOR.MINOR.PATCH."
+    echo "$found"
+}
+
+# Refuses a Cargo.lock whose crate entries are not all version $1: the release job builds
+# --locked.
+lock_agrees() {
+    local crate locked
+    [ -f "$LOCK" ] || die "error: no $LOCK here; the release job builds with --locked."
+    for crate in "${CRATES[@]}"; do
+        locked=$(lock_version "$crate" < "$LOCK")
+        [ "$locked" = "$1" ] \
+            || die "error: $LOCK has $crate at '${locked}', but $MANIFEST says $1. They move together;" \
+                   "       a cargo build puts $LOCK right, then commit it with $MANIFEST."
+    done
+}
+
+# The version a commit's Cargo.toml holds, or nothing (no such commit, no version).
+version_at() { git show "$1:$MANIFEST" 2> /dev/null | manifest_versions | head -1 || true; }
+
+# The newest v* tag by version number, without its "v"; tags that are not versions are ignored.
+newest_tag() {
+    local t
+    git tag -l 'v*' | sed 's/^v//' | while read -r t; do
+        if valid "$t"; then echo "$t"; fi
+    done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+}
+
+# The commit on HEAD's history that moved the version to $1: the newest one that holds $1 and
+# whose first parent does not. Nothing when none did (the version is the first one ever written).
+moved_to() {
+    local c
+    for c in $(git log --first-parent --format=%H -- "$MANIFEST"); do
+        if [ "$(version_at "$c")" = "$1" ] && [ "$(version_at "$c^")" != "$1" ]; then
+            echo "$c"
+            return
+        fi
+    done
+}
+
+bump() {
+    local v committed major minor patch next crate
+    case "$1" in
+        major | minor | patch) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    v=$(current)
+    lock_agrees "$v"
+    committed=$(version_at HEAD)
+    [ -z "$committed" ] || [ "$committed" = "$v" ] \
+        || die "error: $MANIFEST already moves the version since HEAD ($committed -> $v): one bump" \
+               "       per commit. To start over: git checkout HEAD -- $MANIFEST $LOCK"
+    IFS=. read -r major minor patch <<< "$v"
+    case "$1" in
+        major) next="$((major + 1)).0.0" ;;
+        minor) next="$major.$((minor + 1)).0" ;;
+        patch) next="$major.$minor.$((patch + 1))" ;;
+    esac
+    sed -i "/^[[:space:]]*\[package\]/,/^[[:space:]]*\[/ s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\"\)${v//./\\.}\"/\1$next\"/" "$MANIFEST"
+    for crate in "${CRATES[@]}"; do
+        sed -i "/^name = \"$crate\"\$/{n;s/^version = \"${v//./\\.}\"\$/version = \"$next\"/}" "$LOCK"
+    done
+    [ "$(current)" = "$next" ] || die "error: could not rewrite the version in $MANIFEST."
+    lock_agrees "$next"
+    echo "$v -> $next"
+    echo "Commit $MANIFEST and $LOCK with the change, then run: scripts/version tag"
+}
+
+tag() {
+    local v at before newest t sha later
+    v=$(current)
+    git diff --quiet HEAD -- "$MANIFEST" "$LOCK" \
+        || die "error: $MANIFEST or $LOCK has uncommitted changes. Commit the bump with its change" \
+               "       first, then tag."
+    lock_agrees "$v"
+    at=$(moved_to "$v")
+    [ -n "$at" ] \
+        || die "error: no commit on HEAD's history moved the version to $v, so none is the commit" \
+               "       of $v. A commit that ships runs 'scripts/version bump minor|patch' and" \
+               "       commits it with the change."
+    before=$(version_at "$at^")
+    if valid "$before" && ! after "$v" "$before"; then
+        die "error: $(git rev-parse --short "$at") moves the version backwards ($before -> $v)."
+    fi
+    t="v$v"
+    if git rev-parse -q --verify "refs/tags/$t" > /dev/null; then
+        die "error: $t already exists, on $(git rev-parse --short "$t^{commit}")."
+    fi
+    newest=$(newest_tag)
+    if [ -n "$newest" ] && ! after "$v" "$newest"; then
+        die "error: $v is not past v$newest, the newest tag. A version only moves forward."
+    fi
+    git tag -a "$t" -m "$(git log -1 --format=%s "$at")" "$at"
+    sha=$(git rev-parse --short "$at")
+    echo "Tagged $sha as $t: $(git log -1 --format=%s "$at")"
+    later=$(git log --format='  %h %s' "$at..HEAD" -- "${SHIPS[@]}")
+    if [ -n "$later" ]; then
+        printf '%s\n' "warning: these commits since $sha change what ships without moving the" \
+            "         version, so $t does not hold them; a 'scripts/version bump patch' commit" \
+            "         would ship them in the next version:" "$later" >&2
+    fi
+    if git merge-base --is-ancestor "$at" "refs/remotes/$REMOTE/master" 2> /dev/null; then
+        echo "$REMOTE/master has $sha already, so push the tag alone:"
+        echo "  git push $REMOTE $t"
+    else
+        echo "Push the commit with its own tag, in one push:"
+        echo "  git push $REMOTE $sha:refs/heads/master $t"
+    fi
+}
+
+case "${1:-}" in
+    '') current ;;
+    bump) [ $# -eq 2 ] || { usage >&2; exit 2; }; bump "$2" ;;
+    tag) [ $# -eq 1 ] || { usage >&2; exit 2; }; tag ;;
+    -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

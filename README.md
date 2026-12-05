@@ -11,32 +11,27 @@ A simple CLI tool that provides convenient abstractions for common Git commands.
 
 ## Installation
 
-There are two ways to install `git-helper`:
+### Arch Linux (pacman)
 
-<details>
-<summary><b>User-level installation</b></summary>
-
-Install the binary to your Cargo bin directory:
+Each release is a pacman package in the private `pkgs` registry on git.matthewgreen.gg. On a machine whose `/etc/pacman.conf` already names `[pkgs]`:
 
 ```bash
-just install
+sudo pacman -Syu git-helper
 ```
 
-Note: Make sure Cargo's bin directory is part of your PATH, you'll need to do that to run git-helper from anywhere.
+`pacman -Syu` upgrades it with everything else. The package depends on git 2.55 or newer (the first `git push` that takes a remote group, which the `all` group needs); `git-lfs` is optional, for the `git lfs push` commands `remote reinit` prints.
 
-</details>
-<details>
-<summary><b>System-wide installation</b></summary>
+If an older git-helper is still in `~/.cargo/bin` from `cargo install`, remove it so it does not shadow pacman's: `cargo uninstall git-helper`.
 
-Install the binary to /usr/local/bin (requires sudo):
+### Windows
 
-```bash
-just install-system
-```
+Each release page has `git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip`: put the `git-helper.exe` from it in a folder on your PATH.
 
-This method makes the binary available to all users on the system.
+From WSL, in a checkout, `just install-windows` cross-builds `git-helper.exe` and copies it to `%LOCALAPPDATA%\Programs\git-helper`; run it again at a newer checkout to update, and `just uninstall-windows` to remove it. The first time, it says how to put that folder on your PATH if it is not there. The build needs the Windows target and MinGW-w64's linker: `rustup target add x86_64-pc-windows-gnu` and `sudo pacman -S mingw-w64-gcc`.
 
-</details>
+### Building the package yourself
+
+`just package` builds the pacman package into `target/arch` and the Windows archive into `target/dist`, as a release does, and sends nothing; `sudo pacman -U target/arch/git-helper-*.pkg.tar.gz` installs the local build. Releases are made by pushing a `v*` tag (`scripts/version tag`): the tag's CI run gates the commit, then builds both and publishes them (`scripts/release --upload`).
 
 ## Usage
 
@@ -70,7 +65,7 @@ git-helper remote reinit -r gitea https://gitea.example.com/username/repo.git -r
 
 ### The `all` remote group
 
-With more than one remote, git-helper writes a [remote group](https://git-scm.com/docs/git-push#_remote_groups) named `all` (`git config remotes.all "gitea github"`). `git push all master` then runs `git push gitea master` and `git push github master` in turn, and `git fetch all` fetches from each. Pushing to a group needs a recent git (2.56 has it); older ones say `'all' does not appear to be a git repository`.
+With more than one remote, git-helper writes a [remote group](https://git-scm.com/docs/git-push#_remote_groups) named `all` (`git config remotes.all "gitea github"`). `git push all master` then runs `git push gitea master` and `git push github master` in turn, and `git fetch all` fetches from each. Pushing to a group needs git 2.55 or newer, the first whose `git push` takes a group; older ones say `'all' does not appear to be a git repository`.
 
 Older versions of git-helper made `all` a single remote with several push URLs instead. That pushed the commits everywhere but sent Git LFS objects to only one of the URLs. To fix a repository set up that way, rerun `git-helper remote reinit` with its remotes. If it has LFS files, reinit prints the `git lfs push --all <remote>` commands that upload what each remote is missing.
 

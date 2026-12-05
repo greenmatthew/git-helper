@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::commands::remotes::{add_remotes, check_remote_names, clear_all_group, describe, run_git};
+use crate::commands::remotes::{
+    add_remotes, check_remote_names, clear_all_group, describe, run_git,
+};
 
 /// Replaces every remote with the ones given, and the `all` remote group with one naming them.
 /// Rerunning it on a repository set up with the old `all` remote (several push URLs) turns that
@@ -32,12 +34,17 @@ pub fn execute(remotes: &[(String, String)]) -> Result<(), String> {
 
     add_remotes(dir, remotes)?;
 
-    println!("Remote configuration has been successfully reinitialized: {}", describe(remotes));
+    println!(
+        "Remote configuration has been successfully reinitialized: {}",
+        describe(remotes)
+    );
 
     if tracks_lfs_files(dir) {
         println!();
         println!("This repository has Git LFS files, and a remote may be missing some of them:");
-        println!("the old 'all' remote uploaded them to only one of its URLs. To upload what each is missing:");
+        println!(
+            "the old 'all' remote uploaded them to only one of its URLs. To upload what each is missing:"
+        );
         for (name, _) in remotes {
             println!("  git lfs push --all {name}");
         }

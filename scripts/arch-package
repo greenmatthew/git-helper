@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""git-helper as a pacman package, from `cargo build --release` (task 0003).
+
+    scripts/arch-package [--binary FILE] [--notices FILE] [--mtime SECONDS] [--out DIR]
+
+Writes git-helper-X.Y.Z-1-x86_64.pkg.tar.gz into --out (target/arch), X.Y.Z being Cargo.toml's
+[package] version:
+
+    .PKGINFO                                                what pacman and Gitea's registry read
+    .MTREE                                                  what `pacman -Qkk` checks the files
+                                                            against
+    usr/bin/git-helper                                      the release build
+    usr/share/licenses/git-helper/LICENSE                   the repository's LICENSE
+    usr/share/licenses/git-helper/THIRD-PARTY-NOTICES.txt   the crates' notices (scripts/notices)
+
+with a directory entry for every folder on the way. With no --binary it runs `cargo build
+--release --locked` first and packs what that leaves; --binary packs a file already built. With
+no --notices it writes the notices of the crates compiled into the Linux build (`scripts/notices
+--target x86_64-unknown-linux-gnu`); --notices packs a file already written. The package is on
+the tag's public release page too (scripts/release-page), so it carries the licences of
+everything in it.
+
+**What it depends on** is measured, never guessed (DEPENDS). git-helper runs git for every
+command, and writes an `all` remote group that only `git push` of git 2.55.0 or later can push to
+(its release notes: '"git push" learned to take a "remote group" name'), so the package needs
+that git. git-lfs is optional: `remote reinit` asks git for the repository's LFS files and prints
+the `git lfs push --all` commands that upload them, which need it.
+
+Copied from insomniac's scripts/arch-package (its task 0004), itself droidctl's, overseer's and
+ripcord's, itself from Clipper's scripts/lib/arch_package.py, and adapted, not shared: the
+repositories release on their own. Left out: the completions and the man page droidctl's and
+insomniac's binaries print (git-helper prints neither), and insomniac's symlinks. pacman reads
+.PKGINFO for the name, version, architecture and dependencies, extracts the rest, and checks the
+files against .MTREE when asked (`pacman -Qkk`); Gitea's Arch registry reads only .PKGINFO, and
+takes a tar compressed as zst, xz or gz. The fields and their order are makepkg's (write_pkginfo
+in pacman 7.1's makepkg), and so are the .MTREE keys (the ones makepkg asks bsdtar for: type,
+uid, gid, mode, time, size, sha256digest, link), gzipped as makepkg does. No .BUILDINFO: it
+describes a makepkg run, and neither pacman nor Gitea reads it. No makepkg either: the release
+job runs in the rust:1.97.1 image, which is Debian.
+
+**gz, not zst.** The image's python3 (3.13) has no zstd (3.14's compression.zstd is the first),
+and a zstd program would be one more thing to install there. pacman reads a .pkg.tar.gz as it
+reads a .pkg.tar.zst (libarchive), and Gitea accepts it.
+
+**The same bytes every time at one commit.** Every entry is dated --mtime (the commit's time
+unless given) and owned by 0:0 with no names, the gzip headers carry that time and no file name,
+and .PKGINFO's builddate is --mtime too, so a rerun at one commit makes the same package.
+
+**Not stripped.** makepkg would strip the binary; this does not, so a panic's backtrace keeps its
+function names. Cargo's release profile already leaves the debug info out.
+
+Standard library only. Tested by scripts/tests/test_arch_package.py, on stand-ins and on the real
+build.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+NAME = "git-helper"
+RELEASE = 1  # pkgrel: the package of one git-helper version is made once, from its commit
+ARCH = "x86_64"
+SUFFIX = ".pkg.tar.gz"
+
+# What the package says it is: the first line of `git-helper --help` (a test holds the two
+# together).
+DESCRIPTION = "A CLI tool to simplify Git repository management"
+URL = "https://git.matthewgreen.gg/mgreen/git-helper-rs"
+PACKAGER = "git-helper's scripts/arch-package <https://git.matthewgreen.gg/mgreen/git-helper-rs>"
+
+# Arch's package names, sorted as pacman lists them. Measured, never guessed (task 0003's notes):
+#   git>=2.55.0      what every command runs; 2.55.0 is the first whose `git push` takes the
+#                    remote group git-helper writes (`remotes.all`), so an older git could not
+#                    push to `all` at all ("'all' does not appear to be a git repository").
+#   glibc, libgcc    the binary's own libraries: `ldd` names libc.so.6, ld-linux-x86-64.so.2 and
+#                    libgcc_s.so.1, which pacman's database lists in glibc and libgcc. Both are
+#                    in Arch's `base`.
+# Every one is in Arch's own repositories, so plain pacman installs the package.
+DEPENDS = ("git>=2.55.0", "glibc", "libgcc")
+
+# Optional, as makepkg writes them ("name: why"), in the order pacman shows them.
+OPTDEPENDS = (
+    "git-lfs: git lfs push --all, which remote reinit prints for a repository with LFS files",
+)
+
+# The repository's own files the package installs beside LICENSE: (the file in the repository,
+# where the package puts it, its mode). None yet; a task that adds one adds its row here, with a
+# test, in the same commit.
+FILES: tuple[tuple[str, str, int], ...] = ()
+
+LICENSE_DIR = f"usr/share/licenses/{NAME}"
+NOTICES = f"{LICENSE_DIR}/THIRD-PARTY-NOTICES.txt"
+# The target the package's build is for, whose crates' notices it carries.
+TARGET = "x86_64-unknown-linux-gnu"
+
+CHUNK = 1 << 20
+
+# Every path in the package is one of these: no character mtree or the pacman index would have to
+# escape (Gitea skips a name with a newline; mtree escapes spaces and backslashes).
+_SAFE_PATH = re.compile(r"\A[A-Za-z0-9._+/@-]+\Z")
+
+_VERSION = re.compile(r"\A\d+\.\d+\.\d+\Z")
+
+ELF_MAGIC = b"\x7fELF"
+ELF_64 = 2  # e_ident[EI_CLASS]
+ELF_LITTLE = 1  # e_ident[EI_DATA]
+ELF_X86_64 = 62  # e_machine, at offset 18
+
+
+@dataclass(frozen=True)
+class Entry:
+    path: str  # inside the package, with no leading ./ or /
+    kind: str  # "dir" or "file"
+    mode: int
+    source: Path | None = None  # a file's bytes on disk
+    data: bytes | None = None  # or in memory
+
+    def size(self) -> int:
+        if self.kind != "file":
+            return 0
+        return len(self.data) if self.data is not None else self.source.stat().st_size
+
+    def open(self):
+        return io.BytesIO(self.data) if self.data is not None else open(self.source, "rb")
+
+
+@dataclass(frozen=True)
+class Manifest:
+    """What Cargo.toml says of the package."""
+
+    version: str
+    license: str | None  # an SPDX expression; None while Cargo.toml names none
+
+
+def manifest(root: Path = ROOT) -> Manifest:
+    """[package] in ROOT/Cargo.toml; raises ValueError for a version that is not MAJOR.MINOR.PATCH
+    (pacman's pkgver can hold no hyphen, and a pre-release would need one)."""
+    with open(root / "Cargo.toml", "rb") as f:
+        package = tomllib.load(f)["package"]
+    version = package["version"]
+    if not _VERSION.match(version):
+        raise ValueError(f"Cargo.toml's version {version!r} is not MAJOR.MINOR.PATCH")
+    return Manifest(version, package.get("license"))
+
+
+def file_name(version: str) -> str:
+    """git-helper-X.Y.Z-1-x86_64.pkg.tar.gz: makepkg's name for the package of version X.Y.Z."""
+    return f"{NAME}-{version}-{RELEASE}-{ARCH}{SUFFIX}"
+
+
+def pkgver(version: str) -> str:
+    """X.Y.Z-1: what .PKGINFO's pkgver holds, the version and the package release."""
+    return f"{version}-{RELEASE}"
+
+
+def check_binary(binary: Path) -> None:
+    """Raises FileNotFoundError when BINARY is not there, ValueError when it is not an x86-64
+    Linux executable, which would install and fail only when run."""
+    if not binary.is_file():
+        raise FileNotFoundError(f"{binary} is not there: cargo build --release makes it.")
+    with open(binary, "rb") as f:
+        head = f.read(20)
+    if (len(head) < 20 or head[:4] != ELF_MAGIC or head[4] != ELF_64 or head[5] != ELF_LITTLE
+            or int.from_bytes(head[18:20], "little") != ELF_X86_64):
+        raise ValueError(f"{binary} is not an x86-64 Linux executable")
+
+
+def gzipped(data: bytes, mtime: int) -> bytes:
+    """DATA gzipped as makepkg gzips .MTREE, dated MTIME with no file name, so the same bytes
+    every time."""
+    out = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=mtime) as zipped:
+        zipped.write(data)
+    return out.getvalue()
+
+
+def files(binary: Path, root: Path, about: Manifest, notices: bytes,
+          installed=FILES) -> list[Entry]:
+    """The files the package installs, before any folder: the binary, LICENSE when Cargo.toml
+    names a licence, NOTICES and INSTALLED (FILES, unless a test gives its own). Raises
+    FileNotFoundError naming one that is not there, ValueError for a binary that is not x86-64
+    Linux or notices that are empty."""
+    check_binary(binary)
+    if not notices.strip():
+        raise ValueError("the notices are empty: scripts/notices writes them")
+    entries = [Entry(f"usr/bin/{NAME}", "file", 0o755, source=binary),
+               Entry(NOTICES, "file", 0o644, data=notices)]
+    wanted = [(root / source, path, mode) for source, path, mode in installed]
+    if about.license is not None:
+        wanted.append((root / "LICENSE", f"{LICENSE_DIR}/LICENSE", 0o644))
+    for source, path, mode in wanted:
+        if not source.is_file():
+            raise FileNotFoundError(f"{source} is not there")
+        entries.append(Entry(path, "file", mode, source=source))
+    return entries
+
+
+def with_folders(entries: list[Entry]) -> list[Entry]:
+    """ENTRIES and a folder entry (755) for every folder above one, sorted by path as makepkg
+    lists a package (LC_ALL=C sort), so each folder comes before what it holds."""
+    folders = set()
+    for entry in entries:
+        parts = entry.path.split("/")[:-1]
+        folders.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    every = entries + [Entry(folder, "dir", 0o755) for folder in folders]
+    paths = [entry.path for entry in every]
+    twice = sorted({path for path in paths if paths.count(path) > 1})
+    if twice:
+        raise ValueError(f"two entries share a path: {', '.join(twice)}")
+    for entry in every:
+        if not _SAFE_PATH.match(entry.path):
+            raise ValueError(f"{entry.path!r} is not a path the package can hold as it is")
+    return sorted(every, key=lambda entry: entry.path.encode())
+
+
+def sha256(entry: Entry) -> str:
+    """A file's SHA-256, in hex."""
+    digest = hashlib.sha256()
+    with entry.open() as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pkginfo(about: Manifest, mtime: int, installed: int) -> bytes:
+    """.PKGINFO, its fields in makepkg's order (write_pkginfo); INSTALLED is the bytes the
+    package's files take once installed. No license line while Cargo.toml names none: an
+    invented one would be a claim nobody made."""
+    lines = [
+        "# Generated by git-helper's scripts/arch-package (task 0003)",
+        f"pkgname = {NAME}",
+        f"pkgbase = {NAME}",
+        "xdata = pkgtype=pkg",
+        f"pkgver = {pkgver(about.version)}",
+        f"pkgdesc = {DESCRIPTION}",
+        f"url = {URL}",
+        f"builddate = {mtime}",
+        f"packager = {PACKAGER}",
+        f"size = {installed}",
+        f"arch = {ARCH}",
+        *([f"license = {about.license}"] if about.license is not None else []),
+        *(f"depend = {name}" for name in DEPENDS),
+        *(f"optdepend = {line}" for line in OPTDEPENDS),
+    ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def mtree(entries: list[Entry], mtime: int) -> bytes:
+    """.MTREE: one line per entry, .PKGINFO first, with the keys makepkg asks bsdtar for, each
+    line whole (no /set lines), gzipped dated MTIME with no file name."""
+    lines = ["#mtree"]
+    for entry in entries:
+        fields = [f"./{entry.path}", f"time={mtime}.0", f"mode={entry.mode:o}",
+                  f"type={entry.kind}", "uid=0", "gid=0"]
+        if entry.kind == "file":
+            fields += [f"size={entry.size()}", f"sha256digest={sha256(entry)}"]
+        lines.append(" ".join(fields))
+    return gzipped(("\n".join(lines) + "\n").encode(), mtime)
+
+
+def tar_info(entry: Entry, mtime: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(entry.path)
+    info.type = {"dir": tarfile.DIRTYPE, "file": tarfile.REGTYPE}[entry.kind]
+    info.mode = entry.mode
+    info.size = entry.size()
+    info.mtime = mtime
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
+def make(binary: Path, out: Path, mtime: int, notices: bytes, root: Path = ROOT,
+         installed=FILES) -> Path:
+    """The package of ROOT/Cargo.toml's version in OUT, holding BINARY as /usr/bin/git-helper,
+    NOTICES, ROOT's LICENSE and INSTALLED, as files() says; raises FileNotFoundError naming a file
+    that is not there, ValueError for a binary that is not x86-64 Linux, empty notices, a version
+    that is not MAJOR.MINOR.PATCH, or a path the package cannot hold."""
+    about = manifest(root)
+    entries = with_folders(files(binary, root, about, notices, installed))
+    size = sum(entry.size() for entry in entries)
+    info = Entry(".PKGINFO", "file", 0o644, data=pkginfo(about, mtime, size))
+    tree = Entry(".MTREE", "file", 0o644, data=mtree([info, *entries], mtime))
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / file_name(about.version)
+    with open(target, "wb") as raw, \
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=mtime) as zipped, \
+            tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for entry in (info, tree, *entries):
+            if entry.kind == "file":
+                with entry.open() as f:
+                    archive.addfile(tar_info(entry, mtime), f)
+            else:
+                archive.addfile(tar_info(entry, mtime))
+    return target
+
+
+def run(command: list[str]) -> str:
+    """Runs COMMAND in the repository, printing it first, and returns what it printed; exits
+    naming it when it fails."""
+    print(f"    $ {shlex.join(command)}", flush=True)
+    done = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False)
+    if done.returncode != 0:
+        sys.exit(f"error: {shlex.join(command)} exited {done.returncode}")
+    return done.stdout
+
+
+def build() -> Path:
+    """`cargo build --release --locked`, and the binary it left: in the target directory cargo
+    metadata names, so CARGO_TARGET_DIR is honoured."""
+    run(["cargo", "build", "--release", "--locked"])
+    metadata = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+    return Path(metadata["target_directory"]) / "release" / NAME
+
+
+def written_notices() -> bytes:
+    """The notices of the crates in the Linux build, as scripts/notices writes them."""
+    notices = Path(__file__).resolve().parent / "notices"
+    return run([sys.executable, str(notices), "--target", TARGET]).encode()
+
+
+def commit_time() -> int:
+    """The time of the commit checked out, in seconds."""
+    return int(run(["git", "log", "-1", "--format=%ct"]).strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--binary", type=Path,
+                        help="pack this file instead of running cargo build --release")
+    parser.add_argument("--notices", type=Path,
+                        help="pack this file as the crates' notices instead of running "
+                             "scripts/notices")
+    parser.add_argument("--mtime", type=int,
+                        help="the date of every entry, in seconds (default: the commit's)")
+    parser.add_argument("--out", type=Path, default=ROOT / "target" / "arch")
+    args = parser.parse_args()
+    if args.notices is not None and not args.notices.is_file():
+        sys.exit(f"error: {args.notices} is not there: scripts/notices writes it.")
+    binary = args.binary if args.binary is not None else build()
+    notices = args.notices.read_bytes() if args.notices is not None else written_notices()
+    mtime = args.mtime if args.mtime is not None else commit_time()
+    try:
+        made = make(binary, args.out, mtime, notices)
+    except (FileNotFoundError, ValueError) as problem:
+        sys.exit(f"error: {problem}")
+    digest = hashlib.sha256()
+    with open(made, "rb") as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    print(f"    {made}: {made.stat().st_size:,} bytes, SHA-256 {digest.hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()

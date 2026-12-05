@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""git-helper's Windows archive, cross-built on Linux (task 0003).
+
+    scripts/release-archive [--exe FILE] [--notices FILE] [--mtime SECONDS] [--out DIR]
+    scripts/release-archive --check
+
+Writes git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip into --out (target/dist), X.Y.Z being
+Cargo.toml's [package] version, for scripts/release-page to put on the tag's release page beside
+the pacman package. It holds, at its root:
+
+    git-helper.exe             the release build for Windows, x86-64
+    LICENSE.txt                the repository's LICENSE
+    THIRD-PARTY-NOTICES.txt    the notices of the crates in that build (scripts/notices)
+
+With no --exe it runs `cargo build --release --locked --target x86_64-pc-windows-gnu` first and
+packs what that leaves; --exe packs a file already built. With no --notices it writes them
+(`scripts/notices --target x86_64-pc-windows-gnu`). `--check` says whether this machine can make
+the build, and what is missing, without building: the target's standard library (`rustup target
+add x86_64-pc-windows-gnu`) and MinGW-w64's linker, x86_64-w64-mingw32-gcc (Arch's
+mingw-w64-gcc, Debian's gcc-mingw-w64-x86-64). It passes whenever --exe is given, since nothing
+is built then.
+
+**The GNU target, cross-built.** task-board lints its Windows code for x86_64-pc-windows-gnu from
+Linux, since its standard library is all a check needs; a build needs a linker too, and MinGW-w64's
+is one package on Arch and on Debian, the release job's image. The MSVC target would need
+Microsoft's SDK, which no Linux image has. The program is the same either way: std and clap, no C.
+
+**A zip, as Clipper ships its Windows build** (its scripts/lib/release_archives.py, D14): what
+Windows opens with no tool of its own. Python's zipfile, not a zip program: the release job's
+image has none.
+
+**The same bytes every time.** Every entry is dated --mtime (the commit's time unless given),
+stored with Unix modes (755 for the exe, 644 for the texts) and deflated, so a rerun at one tag
+makes the same archive, whose SHA-256 the release page's notes give. The build itself is the same
+at one commit with the toolchain rust-toolchain.toml pins.
+
+Copied in shape from Clipper's scripts/release-archives.py and scripts/lib/release_archives.py
+(its task 51), for one archive rather than two: the Linux build ships as the pacman package
+(scripts/arch-package). Standard library only. Tested by scripts/tests/test_release_archive.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+NAME = "git-helper"
+TARGET = "x86_64-pc-windows-gnu"
+LINKER = "x86_64-w64-mingw32-gcc"  # rustc's default linker for TARGET
+SUFFIX = f"-{TARGET}.zip"
+EXE = f"{NAME}.exe"
+LICENSE = "LICENSE.txt"
+NOTICES = "THIRD-PARTY-NOTICES.txt"
+
+CHUNK = 1 << 20
+
+PE_X86_64 = 0x8664  # IMAGE_FILE_MACHINE_AMD64
+ZIP_EPOCH = 315532800  # 1980-01-01, the earliest time a zip entry can hold
+
+
+def version(root: Path = ROOT) -> str:
+    """Cargo.toml's [package] version."""
+    with open(root / "Cargo.toml", "rb") as f:
+        return tomllib.load(f)["package"]["version"]
+
+
+def file_name(release: str) -> str:
+    """git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip."""
+    return f"{NAME}-{release}{SUFFIX}"
+
+
+def check_exe(exe: Path) -> None:
+    """Raises FileNotFoundError when EXE is not there, ValueError when it is not an x86-64 Windows
+    executable (a PE file for AMD64), which would unpack and fail only when run."""
+    if not exe.is_file():
+        raise FileNotFoundError(f"{exe} is not there: cargo build --release --target {TARGET} "
+                                "makes it.")
+    with open(exe, "rb") as f:
+        head = f.read(4096)
+    pe = int.from_bytes(head[0x3C:0x40], "little") if len(head) >= 0x40 else 0
+    if (head[:2] != b"MZ" or len(head) < pe + 6 or head[pe:pe + 4] != b"PE\0\0"
+            or int.from_bytes(head[pe + 4:pe + 6], "little") != PE_X86_64):
+        raise ValueError(f"{exe} is not an x86-64 Windows executable")
+
+
+def make(exe: Path, out: Path, mtime: int, notices: bytes, root: Path = ROOT) -> Path:
+    """The archive of ROOT/Cargo.toml's version in OUT, holding EXE, ROOT's LICENSE and NOTICES;
+    raises FileNotFoundError naming a file that is not there, ValueError for an exe that is not
+    x86-64 Windows or empty notices."""
+    check_exe(exe)
+    if not notices.strip():
+        raise ValueError("the notices are empty: scripts/notices writes them")
+    license_file = root / "LICENSE"
+    if not license_file.is_file():
+        raise FileNotFoundError(f"{license_file} is not there")
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / file_name(version(root))
+    entries = [(EXE, 0o755, exe.read_bytes()), (LICENSE, 0o644, license_file.read_bytes()),
+               (NOTICES, 0o644, notices)]
+    with zipfile.ZipFile(target, "w") as archive:
+        for name, mode, data in entries:
+            info = zipfile.ZipInfo(name, date_time=time.gmtime(max(mtime, ZIP_EPOCH))[:6])
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3  # Unix, so the mode below is read
+            info.external_attr = ((0o100000 | mode) & 0xFFFF) << 16
+            archive.writestr(info, data)
+    return target
+
+
+def missing() -> list[str]:
+    """What this machine lacks to cross-build the exe, one line each saying how to get it."""
+    lacking = []
+    if shutil.which("rustup"):
+        done = subprocess.run(["rustup", "target", "list", "--installed"], cwd=ROOT,
+                              capture_output=True, text=True, check=False)
+        if TARGET not in done.stdout.split():
+            lacking.append(f"the {TARGET} target's standard library: rustup target add {TARGET}")
+    if not shutil.which(LINKER):
+        lacking.append(f"MinGW-w64's linker, {LINKER}: sudo pacman -S mingw-w64-gcc on Arch, "
+                       "apt-get install gcc-mingw-w64-x86-64 on Debian")
+    return lacking
+
+
+def run(command: list[str]) -> str:
+    """Runs COMMAND in the repository, printing it first, and returns what it printed; exits
+    naming it when it fails."""
+    print(f"    $ {shlex.join(command)}", flush=True)
+    done = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False)
+    if done.returncode != 0:
+        sys.exit(f"error: {shlex.join(command)} exited {done.returncode}")
+    return done.stdout
+
+
+def build() -> Path:
+    """`cargo build --release --locked --target TARGET`, and the exe it left, in the target
+    directory cargo metadata names, so CARGO_TARGET_DIR is honoured."""
+    lacking = missing()
+    if lacking:
+        sys.exit("error: the Windows build cannot be made here; it needs " + "; and ".join(lacking))
+    run(["cargo", "build", "--release", "--locked", "--target", TARGET])
+    metadata = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+    return Path(metadata["target_directory"]) / TARGET / "release" / EXE
+
+
+def written_notices() -> bytes:
+    """The notices of the crates in the Windows build, as scripts/notices writes them."""
+    notices = Path(__file__).resolve().parent / "notices"
+    return run([sys.executable, str(notices), "--target", TARGET]).encode()
+
+
+def commit_time() -> int:
+    """The time of the commit checked out, in seconds."""
+    return int(run(["git", "log", "-1", "--format=%ct"]).strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true",
+                        help="say whether the Windows build can be made here; build nothing")
+    parser.add_argument("--exe", type=Path,
+                        help=f"pack this file instead of running cargo build --target {TARGET}")
+    parser.add_argument("--notices", type=Path,
+                        help="pack this file as the crates' notices instead of running "
+                             "scripts/notices")
+    parser.add_argument("--mtime", type=int,
+                        help="the date of every entry, in seconds (default: the commit's)")
+    parser.add_argument("--out", type=Path, default=ROOT / "target" / "dist")
+    args = parser.parse_args()
+    if args.check:
+        lacking = [] if args.exe is not None else missing()
+        for line in lacking:
+            print(f"missing: {line}", file=sys.stderr)
+        sys.exit(1 if lacking else 0)
+    if args.notices is not None and not args.notices.is_file():
+        sys.exit(f"error: {args.notices} is not there: scripts/notices writes it.")
+    exe = args.exe if args.exe is not None else build()
+    notices = args.notices.read_bytes() if args.notices is not None else written_notices()
+    mtime = args.mtime if args.mtime is not None else commit_time()
+    try:
+        made = make(exe, args.out, mtime, notices)
+    except (FileNotFoundError, ValueError) as problem:
+        sys.exit(f"error: {problem}")
+    digest = hashlib.sha256()
+    with open(made, "rb") as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    print(f"    {made}: {made.stat().st_size:,} bytes, SHA-256 {digest.hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""A v* tag's Gitea release page, with its notes, the pacman package and the Windows archive (task
+0003).
+
+The pages of the releases outside the kept set lose their files, never the page.
+
+    scripts/release-page notes --tag vX.Y.Z [--ref REF] [--out FILE] [FILE...]
+    scripts/release-page keep --tag vX.Y.Z [--remote origin] [--out FILE]
+    scripts/release-page publish --tag vX.Y.Z FILE...
+    scripts/release-page prune --keep FILE [--dry-run]
+
+Run by scripts/release: `notes` every time; `keep` first with --upload, before anything is built,
+then `publish` and `prune`, which is what a v* tag's release job runs (.gitea/workflows/check.yml)
+once that commit's gate is green.
+
+**notes** writes a page's notes (to --out, else standard output), read from REF (HEAD) and never
+from the working tree:
+
+    **<the commit's subject>**
+
+    <its task's Goal, each paragraph one line>
+
+    Version X.Y.Z, commit `<the first 10 of its SHA>`.
+
+    - `git-helper-X.Y.Z-1-x86_64.pkg.tar.gz`: Arch Linux, x86-64: the pacman package, ...
+      SHA-256 `<hex>`.
+    - `git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip`: Windows, x86-64: `git-helper.exe`, ...
+
+    <a paragraph on how each is installed>
+
+The task is the one the subject leads with (`[0003] ...`, the subject .claude/manager.md asks
+for); a subject that names none (`[board] ...`) gets no Goal. A task the commit holds no file for,
+or whose file has no Goal, is said in the notes and on stderr, never dropped. **Each paragraph is
+one line**: Gitea renders a release's notes as it renders a comment, breaking the line at every
+newline, and a task's Goal is wrapped in its file, so its lines are joined; a blank line and a
+list item keep theirs. A FILE is the pacman package (scripts/arch-package) or the Windows archive
+(scripts/release-archive); anything else is refused.
+
+**publish** makes or finds --tag's page and puts each FILE on it, the title being the tag and the
+commit's subject (as scripts/version tag writes the tag's message) and the notes `notes` read at
+the tag:
+
+  1. The page, made (POST) when the tag has none.
+  2. Each file. Left as it is when the page's notes are these already and it holds one file of
+     that name and size. Otherwise every file of that name is deleted and the file uploaded; an
+     upload answered with a timeout, a dropped connection or a 5xx is read back, and tried again
+     only when Gitea did not store it, TRIES in all; a 4xx is not tried again. A file that fails
+     is said, and the others are still put on the page.
+  3. The title and notes, rewritten (PATCH) when they differ, and only once every file is on the
+     page. Notes Gitea stored trimmed or with other line endings count as the same (same()):
+     whether it alters them is not known, and a difference there alone must not make a rerun
+     write.
+
+Gitea gives a file no checksum, but the notes give each file's SHA-256 and are written only once
+the files are in place, so notes naming a file beside a file of its name and size mean that file
+is this one. A rerun at the tag makes the same bytes (scripts/arch-package,
+scripts/release-archive), finds the page as it left it and writes nothing.
+
+**Public.** git-helper-rs is a public repository, so its release pages are too. insomniac's and
+ripcord's copies of this script refuse a repository anyone can read, because their builds carry
+no notices of the crates compiled into them; git-helper's carry them (scripts/notices), in the
+package and in the archive, so there is nothing to refuse.
+
+**keep** decides which releases keep their files, by version number alone, with
+scripts/lib/release_versions.py: Otter's rule, copied whole. Files stay on every release of the
+newest minor version, on the newest release of each of the 5 minor versions before it, and on the
+last release of every older major, forever; every other release loses its files, on its page and in
+the pacman registry, and every page stays. It counts every vMAJOR.MINOR.PATCH tag on --remote, every
+page and --tag itself, so a tag whose own job is still running counts, and the order release jobs
+run or finish in never changes what is kept (the module's docstring says why). A --tag outside the
+kept set would lose its files at once: it is refused (TooOld, exit 3) with nothing written, said
+as a warning rather than an error, because scripts/release then skips the tag and passes. The
+decision goes to --out (scripts/lib/release_decision.py) for `prune` and scripts/arch-registry
+--prune to act on once the uploads are done; pages or tags that cannot be listed exit 1.
+
+**prune** acts on that decision: each page of a release it prunes loses its files, never the page,
+and says so once, in a paragraph ending its notes (gone()) -- when it had files, deleted now or
+listed by its notes. A rerun finds nothing to delete or say, and writes nothing. A page that fails
+is said, the rest still go, and the run exits 1.
+
+**Exit codes**, tb's meanings: 0 done; 1 it could not run, or something failed (said above it); 2
+the command line is wrong (argparse's); 3 refused, with nothing written (a tag the rule refuses).
+A refusal is never 2, so a wrong command line can never pass for a tag the rule refuses and skip a
+release in silence (droidctl's scripts/release-keep found this).
+
+**Environment**, for publish, keep and prune: GITEA_TOKEN; GITEA_URL or GITHUB_SERVER_URL;
+GITEA_REPO or GITHUB_REPOSITORY, as owner/name. Gitea Actions sets the GITHUB_* two under GitHub's
+names, and the release job's own token, which check.yml gives `contents: write`, may write
+releases. From a workstation, the remote that is Gitea is `gitea`:
+
+    GITEA_TOKEN=... GITEA_URL=https://git.matthewgreen.gg GITEA_REPO=mgreen/git-helper-rs \\
+        scripts/release-page keep --tag vX.Y.Z --remote gitea
+
+**The calls**, as Clipper read them in the source of Gitea v28.3.0 (its docs/api-notes.md, Gitea's
+releases API), and as ripcord's tag runs have made them since 2026-11-16:
+
+    GET    /api/v1/repos/{repo}/releases?limit=50&page=N   the releases, never a bare tag
+    GET    /api/v1/repos/{repo}/releases/tags/{tag}        one release, 404 when there is none
+    POST   /api/v1/repos/{repo}/releases                   {tag_name, name, body, draft,
+                                                           prerelease}: a pushed tag becomes a
+                                                           release; 409 when it has one
+    PATCH  /api/v1/repos/{repo}/releases/{id}              the same fields; one left out, or
+                                                           empty, is kept as it was
+    POST   /api/v1/repos/{repo}/releases/{id}/assets?name= the multipart field `attachment`, 201
+    GET    /api/v1/repos/{repo}/releases/{id}/assets       its files, each with its name and size
+                                                           in bytes, and no checksum
+    DELETE /api/v1/repos/{repo}/releases/{id}/assets/{id}  204
+
+Nothing here deletes a page: `prune` deletes the files on one (DELETE .../assets/{id}) and adds a
+paragraph to its notes (PATCH with the body alone).
+
+Copied from insomniac's scripts/release-page (its task 0004), itself ripcord's (its tasks 39, 40
+and 77), itself adapted from Clipper's scripts/gitea-release.py and release-notes.py, and adapted,
+not shared: the repositories release on their own. Changed here: two files on a page rather than
+one archive, and no refusal of a public repository (above). `keep` and `prune` are steps 1 and 4
+of Otter's scripts/gitea-release.py (its task 421), split around the uploads. Standard library
+only. Tested against a fake Gitea by scripts/tests/test_release_page.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+# The rule and the decision, from scripts/lib; no bytecode left beside them, as the gate's -B.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import release_decision  # noqa: E402
+from release_versions import TooOld, rule, tag_key  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+TRIES = 3
+WAIT = 30  # seconds before the first read-back of a failed upload, doubled after each try
+CHUNK = 1 << 20
+
+# Cloudflare sits in front of git.matthewgreen.gg and bans urllib's own agent string, answering
+# 403 before Gitea sees the call (Clipper's scripts/lib/gitea_wiki.py); an agent string of our own
+# gets through.
+USER_AGENT = "git-helper-release/1.0 (+https://git.matthewgreen.gg/mgreen/git-helper-rs)"
+
+_JOB_TOKEN = ("GITEA_TOKEN (in the release job, the job's own token, which check.yml gives "
+              "`contents: write`)")
+REFUSED = {
+    401: f". Gitea refused the token: it did not accept {_JOB_TOKEN} for that call.",
+    403: f". Gitea refused the token: {_JOB_TOKEN} may not make that call.",
+}
+
+# The task ids a commit's subject leads with: "[0003] ..." or, for a pair, "[0012, 0034] ...".
+# "[board] ..." and the like name none.
+IDS = re.compile(r"^\[(\d+(?:\s*(?:,|\+|&|and)\s*\d+)*)\]")
+# A line that starts a Markdown list item: never joined to the line above.
+ITEM = re.compile(r"^\s*(?:[-+*]|\d{1,9}[.)])(?:\s|$)")
+# A line of the notes naming a file the page carried (Asset.line()).
+LISTED = re.compile(r"^- `git-helper-[^`]*\.(?:pkg\.tar\.gz|zip)`: ", re.M)
+# The files a page carries, by how their names end: the pacman package and the Windows archive.
+PACKAGE = ".pkg.tar.gz"
+ARCHIVE = ".zip"
+# owner/name, each as Gitea allows a name, so the pair goes into a URL as it is.
+_REPO = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+
+# What a page outside the kept set says once its files are gone (gone()); found by its start.
+GONE = "This version's files are no longer kept"
+
+# The paragraph ending a page's notes: how git-helper is installed.
+INSTALL = ("On Arch, pacman installs and upgrades git-helper from the pkgs registry, with the git "
+           "it needs: `sudo pacman -Syu git-helper`. On Windows, put `git-helper.exe` in a folder "
+           "on PATH; from WSL, `just install-windows` in a checkout builds it and puts it there.")
+
+
+class GiteaError(Exception):
+    """A call Gitea answered with an error (status is its HTTP status), or one that did not
+    reach it (status 0)."""
+
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+class GitError(Exception):
+    """A git command that failed: what was asked and what git said."""
+
+
+# What a refusal exits with: tb's 3, never argparse's 2 (the module's docstring, Exit codes).
+REFUSED_EXIT = 3
+
+
+# --- git -------------------------------------------------------------------------------------
+
+
+def redact(text: str) -> str:
+    """TEXT with the credentials of any address in it hidden: the release job's origin carries its
+    token."""
+    return re.sub(r"(://)[^/@\s]+@", r"\1***@", text)
+
+
+def git(root: Path, *args: str) -> bytes:
+    # GIT_TERMINAL_PROMPT=0: nothing here may wait for someone to type credentials.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    done = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, check=False)
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout).decode("utf-8", "replace").strip()
+        raise GitError(redact(f"git {' '.join(args)}: {said or f'exit {done.returncode}'}"))
+    return done.stdout
+
+
+@dataclass(frozen=True)
+class Commit:
+    """One commit's tree, as git holds it."""
+
+    root: Path
+    sha: str
+    subject: str
+    paths: frozenset[str]
+
+    @classmethod
+    def at(cls, root: Path, ref: str) -> Commit:
+        try:
+            sha = git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").decode().strip()
+        except GitError:
+            raise GitError(f"{ref} is not a commit in this checkout.") from None
+        subject = git(root, "log", "-1", "--format=%s", sha).decode("utf-8").strip()
+        listed = git(root, "ls-tree", "-r", "-z", "--name-only", sha).decode("utf-8")
+        return cls(root, sha, subject, frozenset(filter(None, listed.split("\0"))))
+
+    @property
+    def short(self) -> str:
+        """The first 10 of the SHA: a fixed length, so the notes are the same in any clone (git's
+        own --short grows with the repository)."""
+        return self.sha[:10]
+
+    def read(self, path: str) -> str:
+        return git(self.root, "cat-file", "blob", f"{self.sha}:{path}").decode("utf-8")
+
+
+# --- the notes -------------------------------------------------------------------------------
+
+
+def task_ids(subject: str) -> list[int]:
+    """The task ids a commit's subject leads with, in order: none for a board commit."""
+    found = IDS.match(subject)
+    return [int(n) for n in re.findall(r"\d+", found.group(1))] if found else []
+
+
+def task_path(commit: Commit, task_id: int) -> str | None:
+    """The task's file in the commit, tasks/NNNN-slug.md; the id matches with any number of
+    leading zeros."""
+    name = re.compile(rf"tasks/0*{task_id}-[^/]*\.md")
+    found = sorted(path for path in commit.paths if name.fullmatch(path))
+    return found[0] if found else None
+
+
+def goal(text: str) -> str:
+    """A task's ## Goal, without the blank lines around it: written before the work, it says
+    what the change is for rather than how it was done."""
+    lines, on = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            on = line.rstrip() == "## Goal"
+            continue
+        if on:
+            lines.append(line)
+    return "\n".join(lines).strip("\n")
+
+
+def one_line(text: str) -> str:
+    """Each paragraph of TEXT on one line: its wrapped lines joined with a space, blank lines
+    kept, a list item's line never joined to the one above."""
+    out: list[str] = []
+    joining = False
+    for line in text.splitlines():
+        words = line.strip()
+        if not words:
+            out.append("")
+            joining = False
+        elif joining and not ITEM.match(line):
+            out[-1] = f"{out[-1]} {words}"
+        else:
+            out.append(words)
+            joining = True
+    return "\n".join(out).strip("\n")
+
+
+@dataclass(frozen=True)
+class Task:
+    id: int
+    path: str | None  # None: the commit holds no file for this id
+    goal: str
+
+
+def tasks_of(commit: Commit) -> list[Task]:
+    """The tasks the commit's subject names, each with its Goal."""
+    tasks = []
+    for task_id in task_ids(commit.subject):
+        path = task_path(commit, task_id)
+        tasks.append(Task(task_id, path, goal(commit.read(path)) if path else ""))
+    return tasks
+
+
+def problems_of(commit: Commit, tasks: list[Task], tag: str) -> list[str]:
+    """What the notes cannot show as they should, one line each, for the log."""
+    said = []
+    for task in tasks:
+        if task.path is None:
+            said.append(f"{commit.short} names task {task.id:04d}, but holds no "
+                        f"tasks/{task.id:04d}-*.md")
+        elif not task.goal.strip():
+            said.append(f"{task.path} has no ## Goal at {tag}, so the notes show none for it")
+    return said
+
+
+@dataclass(frozen=True)
+class Asset:
+    """A file the page carries: the pacman package or the Windows archive."""
+
+    name: str
+    size: int  # bytes
+    sha256: str
+    held: tuple[str, ...]  # what it holds: the files the package installs, or the archive's
+
+    @classmethod
+    def of(cls, path: Path) -> Asset:
+        """The file at PATH; raises ValueError for one that is neither a pacman package (a gzipped
+        tar holding .PKGINFO) nor a zip."""
+        digest = hashlib.sha256()
+        size = 0
+        with open(path, "rb") as f:
+            while chunk := f.read(CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+        if path.name.endswith(PACKAGE):
+            try:
+                with tarfile.open(path, mode="r:gz") as package:
+                    names = [entry.name for entry in package.getmembers() if entry.isfile()]
+            except tarfile.TarError as error:
+                raise ValueError(f"{path} is not a gzipped tar: {error}") from None
+            if ".PKGINFO" not in names:
+                raise ValueError(f"{path} holds no .PKGINFO, so it is not a pacman package")
+            held = tuple(name for name in names if not name.startswith("."))
+        elif path.name.endswith(ARCHIVE):
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    held = tuple(info.filename for info in archive.infolist()
+                                 if not info.is_dir())
+            except zipfile.BadZipFile as error:
+                raise ValueError(f"{path} is not a zip: {error}") from None
+        else:
+            raise ValueError(f"{path} is neither the pacman package (*{PACKAGE}) nor the Windows "
+                             f"archive (*{ARCHIVE}): a release page carries those alone")
+        return cls(path.name, size, digest.hexdigest(), held)
+
+    def line(self) -> str:
+        """The file in the notes: what it is and holds, then its size and SHA-256."""
+        if self.name.endswith(PACKAGE):
+            what = (f"Arch Linux, x86-64: the pacman package, as the pkgs registry holds it, "
+                    f"installing {', '.join(f'`/{name}`' for name in self.held)}")
+        else:
+            what = f"Windows, x86-64: {', '.join(f'`{name}`' for name in self.held)}"
+        return (f"- `{self.name}`: {what}. {self.size / 1_000_000:.1f} MB ({self.size:,} bytes), "
+                f"SHA-256 `{self.sha256}`.")
+
+
+def title(commit: Commit, tag: str) -> str:
+    """The page's title: the tag and the subject, as scripts/version tag writes the tag's
+    message."""
+    return f"{tag} - {commit.subject}"
+
+
+def notes(commit: Commit, tasks: list[Task], *, tag: str, assets: list[Asset]) -> str:
+    """A release page's notes (the module's docstring), each paragraph and list item one line."""
+    version = tag.removeprefix("v")
+    out = [f"**{commit.subject}**", ""]
+    goals = [task for task in tasks if task.goal.strip()]
+    for task in goals:
+        said = one_line(task.goal)
+        out += [f"Task {task.id:04d}: {said}" if len(goals) > 1 else said, ""]
+    for task in tasks:
+        if task.path is None:
+            out += [f"The commit holds no file for task {task.id:04d}.", ""]
+        elif not task.goal.strip():
+            out += [f"Task {task.id:04d}'s file at this commit has no Goal.", ""]
+    out += [f"Version {version}, commit `{commit.short}`."]
+    if assets:
+        out += ["", *(asset.line() for asset in assets), "", INSTALL]
+    return "\n".join(out) + "\n"
+
+
+# --- Gitea -----------------------------------------------------------------------------------
+
+
+def where(env) -> tuple[str, str, str]:
+    """(server, owner/name, token) from the environment, or a GiteaError naming what is missing:
+    GITEA_TOKEN; GITEA_URL or GITHUB_SERVER_URL; GITEA_REPO or GITHUB_REPOSITORY."""
+    token = (env.get("GITEA_TOKEN") or "").strip()
+    if not token:
+        raise GiteaError("GITEA_TOKEN is not set. In the release job it is the job's own token "
+                         "(check.yml's `secrets.GITEA_TOKEN`); by hand, a token of yours that may "
+                         "write the repository's releases.")
+    server = env.get("GITEA_URL") or env.get("GITHUB_SERVER_URL")
+    if not server:
+        raise GiteaError("set GITEA_URL, e.g. https://git.matthewgreen.gg")
+    repo = (env.get("GITEA_REPO") or env.get("GITHUB_REPOSITORY") or "").strip("/")
+    if not repo:
+        raise GiteaError("set GITEA_REPO as owner/name, e.g. mgreen/git-helper-rs")
+    if not _REPO.match(repo):
+        raise GiteaError(f"the repository is {repo!r}, not owner/name")
+    return server.rstrip("/"), repo, token
+
+
+class Gitea:
+    """One repository's releases."""
+
+    def __init__(self, server: str, repo: str, token: str):
+        self.repo = repo
+        self.base = f"{server.rstrip('/')}/api/v1/repos/{repo}"
+        self.token = token
+
+    def call(self, method, path, body=None, content_type="application/json", ok_missing=False,
+             signed=True):
+        data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
+        request = urllib.request.Request(f"{self.base}{path}", data=data, method=method)
+        if signed:
+            request.add_header("Authorization", f"token {self.token}")
+        request.add_header("Accept", "application/json")
+        request.add_header("User-Agent", USER_AGENT)
+        if data is not None:
+            request.add_header("Content-Type", content_type)
+        shown = path or "/"
+        try:
+            with urllib.request.urlopen(request, timeout=600) as response:
+                text = response.read().decode()
+                return json.loads(text) if text else None
+        except urllib.error.HTTPError as error:
+            with error:
+                detail = error.read().decode(errors="replace").strip()
+            if ok_missing and error.code == 404:
+                return None
+            reason = f" {error.reason}" if error.reason else ""
+            refused = REFUSED.get(error.code, "") if signed else ""
+            raise GiteaError(f"{method} {shown} answered {error.code}{reason}: {detail[:500]}"
+                             f"{refused}", error.code) from None
+        except OSError as error:  # URLError, a timeout, a connection dropped before the answer
+            raise GiteaError(f"{method} {shown} did not reach the server: "
+                             f"{getattr(error, 'reason', error)}") from None
+        except http.client.HTTPException as error:  # an answer cut off partway
+            raise GiteaError(f"{method} {shown} got no whole answer from the server: "
+                             f"{type(error).__name__} {error}") from None
+
+    def releases(self) -> list[dict]:
+        """Every release, page by page until an empty one."""
+        found, page = [], 1
+        while True:
+            batch = self.call("GET", f"/releases?limit=50&page={page}")
+            if not batch:
+                return found
+            found.extend(batch)
+            page += 1
+
+    def release(self, tag: str) -> dict | None:
+        """TAG's release, or None when it has no page."""
+        return self.call("GET", f"/releases/tags/{urllib.parse.quote(tag)}", ok_missing=True)
+
+    def assets(self, release_id) -> list[dict]:
+        """The files on a release, as Gitea lists them."""
+        return self.call("GET", f"/releases/{release_id}/assets") or []
+
+    def upload(self, release_id, path: Path) -> dict:
+        boundary = uuid.uuid4().hex
+        body = b"".join([
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="attachment"; filename="{path.name}"\r\n'.encode(),
+            f"Content-Type: {content_type(path)}\r\n\r\n".encode(),
+            path.read_bytes(),
+            f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        query = urllib.parse.urlencode({"name": path.name})
+        return self.call("POST", f"/releases/{release_id}/assets?{query}", body,
+                         content_type=f"multipart/form-data; boundary={boundary}")
+
+
+# --- publish ---------------------------------------------------------------------------------
+
+
+def content_type(path: Path) -> str:
+    """What a file is, for its upload: the package is a gzipped tar, the archive a zip."""
+    return "application/zip" if path.name.endswith(ARCHIVE) else "application/gzip"
+
+
+class NotAttached(Exception):
+    """The file is not on the page; the message says why."""
+
+
+def same(stored, ours: str) -> bool:
+    """Whether the title or notes Gitea holds are OURS, whatever line endings or whitespace at
+    either end it stored them with: a difference there alone must not make a rerun write."""
+    def plain(text):
+        return (text or "").replace("\r\n", "\n").strip()
+    return plain(stored) == plain(ours)
+
+
+def attach(gitea: Gitea, release_id, path: Path, *, tries: int = TRIES, wait: float = WAIT,
+           say: Callable[[str], None], warn: Callable[[str], None],
+           sleep: Callable[[float], None] = time.sleep) -> int:
+    """Uploads PATH to the release and answers how many uploads were sent; raises NotAttached.
+
+    An upload answered with a timeout, a dropped connection or a 5xx may have been stored all the
+    same, so the release's files are read back after a wait (WAIT seconds, doubled after each try):
+    one of the same name and size is taken as uploaded (Gitea lists a file only once it is stored
+    whole, and gives no checksum); otherwise any copy of the name is deleted (two of one name
+    would leave neither at its /releases/download/<tag>/<name> address) and the upload tried again,
+    TRIES in all. A 4xx is Gitea refusing it, and another try would not change that."""
+    name = path.name
+    size = path.stat().st_size
+
+    def named():
+        return [a for a in gitea.assets(release_id) if a.get("name") == name]
+
+    def remove(copies, why):
+        for copy in copies:
+            try:
+                gitea.call("DELETE", f"/releases/{release_id}/assets/{copy['id']}")
+                say(f"  deleted a copy of {name} of {copy.get('size')} bytes: {why}")
+            except GiteaError as error:
+                warn(f"a copy of {name} of {copy.get('size')} bytes ({why}) could not be "
+                     f"deleted, so the page holds more than one: {error}")
+
+    for attempt in range(1, tries + 1):
+        try:
+            asset = gitea.upload(release_id, path)
+        except GiteaError as error:
+            if error.status != 0 and error.status < 500:
+                raise NotAttached(f"Gitea refused it ({error.status}), so it was not tried "
+                                  f"again: {error}") from None
+            warn(f"try {attempt} of {tries} to upload {name} failed: {error}")
+            pause = wait * 2 ** (attempt - 1)
+            say(f"  waiting {pause:g} s, then reading the release's files back: Gitea may have "
+                "stored it anyway")
+            sleep(pause)
+            try:
+                copies, looked = named(), True
+            except GiteaError as unread:
+                warn(f"the release's files could not be read back, so whether Gitea stored "
+                     f"{name} is not known: {unread}")
+                copies, looked = [], False
+            whole = [c for c in copies if c.get("size") == size]
+            if whole:
+                remove([c for c in copies if c is not whole[0]], "a second copy")
+                say(f"  Gitea stored it anyway: {name} is on the page, {size:,} bytes, so it is "
+                    "taken as uploaded")
+                return attempt
+            remove(copies, f"not {size:,} bytes, so not this file whole")
+            if attempt == tries:
+                held = ("Gitea holds no copy of it" if looked
+                        else "whether Gitea holds a copy could not be read")
+                raise NotAttached(f"{tries} tries failed and {held}; the last answer: "
+                                  f"{error}") from None
+            say(f"  {name} is not there; try {attempt + 1} of {tries}")
+            continue
+        if attempt > 1:
+            try:
+                remove([c for c in named() if c.get("id") != asset.get("id")],
+                       "an earlier try, stored late")
+            except GiteaError as unread:
+                warn(f"the release's files could not be read back to look for a late copy of "
+                     f"{name} from an earlier try: {unread}")
+        return attempt
+    raise NotAttached(f"no try was made (tries {tries})")
+
+
+def publish(gitea: Gitea, commit: Commit, tag: str, paths: list[Path], *,
+            say: Callable[[str], None], warn: Callable[[str], None], tries: int = TRIES,
+            wait: float = WAIT, sleep: Callable[[float], None] = time.sleep) -> list[str]:
+    """TAG's page with its notes and the files PATHS (the module's docstring, steps 1 to 3).
+    Answers what failed, one line each: nothing when the page holds these notes and these files.
+    Raises GiteaError for a call that failed before anything was written, ValueError for a file
+    the page does not carry."""
+    assets = [Asset.of(path) for path in paths]
+    tasks = tasks_of(commit)
+    for line in problems_of(commit, tasks, tag):
+        warn(line)
+    body = notes(commit, tasks, tag=tag, assets=assets)
+    name = title(commit, tag)
+
+    release = gitea.release(tag)
+    if release is None:
+        release = gitea.call("POST", "/releases", {"tag_name": tag, "name": name, "body": body,
+                                                   "draft": False, "prerelease": False})
+        say(f"Made the {tag} release page, \"{name}\".")
+        current = True
+    else:
+        current = same(release.get("name"), name) and same(release.get("body"), body)
+        say(f"Found the {tag} release page; " + (
+            "its title and notes are these already." if current else
+            "its title and notes are rewritten once its files are on it."))
+
+    failed = []
+    for asset, path in zip(assets, paths):
+        copies = [a for a in release.get("assets") or [] if a.get("name") == asset.name]
+        if current and len(copies) == 1 and copies[0].get("size") == asset.size:
+            say(f"  {asset.name}: on the page already, {asset.size:,} bytes, beside notes that "
+                f"give its SHA-256 {asset.sha256}: nothing to do.")
+            continue
+        try:
+            for copy in copies:
+                gitea.call("DELETE", f"/releases/{release['id']}/assets/{copy['id']}")
+                say(f"  deleted the {asset.name} that was there ({copy.get('size')} bytes)")
+        except GiteaError as error:
+            failed.append(f"{asset.name} was not replaced: the copy already there could not be "
+                          f"deleted, so no new one was uploaded: {error}")
+            continue
+        try:
+            sent = attach(gitea, release["id"], path, tries=tries, wait=wait, say=say, warn=warn,
+                          sleep=sleep)
+        except NotAttached as error:
+            failed.append(f"{asset.name} is not on the {tag} release page: {error}")
+            continue
+        how = f", on try {sent} of {tries}" if sent > 1 else ""
+        say(f"  attached {asset.name} ({asset.size:,} bytes, SHA-256 {asset.sha256}){how}")
+    if failed:
+        return failed
+    if not current:
+        try:
+            gitea.call("PATCH", f"/releases/{release['id']}", {"name": name, "body": body})
+        except GiteaError as error:
+            return [f"the {tag} release page holds its files, but its title and notes were not "
+                    f"rewritten: {error}"]
+        say(f"  rewrote the {tag} release page's title and notes")
+    return []
+
+
+# --- keep and prune --------------------------------------------------------------------------
+
+
+def remote_tags(root: Path, remote: str) -> dict[str, str]:
+    """{tag: the commit it names} for every vMAJOR.MINOR.PATCH tag on REMOTE, an annotated tag
+    peeled to its commit (ls-remote's `<tag>^{}` line). Raises GitError when the remote cannot be
+    asked."""
+    listed = git(root, "ls-remote", "--tags", remote).decode()
+    found, peeled = {}, {}
+    for line in listed.splitlines():
+        sha, _, ref = line.partition("\t")
+        if not ref.startswith("refs/tags/"):
+            continue
+        name = ref[len("refs/tags/"):]
+        if name.endswith("^{}"):
+            peeled[name[:-3]] = sha
+        else:
+            found[name] = sha
+    return {name: peeled.get(name, sha) for name, sha in found.items() if tag_key(name)}
+
+
+def keep(root: Path, gitea: Gitea, *, tag: str, remote: str) -> dict:
+    """Which releases keep their files once TAG is out, among every page and every tag on REMOTE
+    (the module's docstring): release_decision.decide's answer. Raises TooOld when TAG would lose
+    its own at once, and GiteaError or GitError when the pages or the tags cannot be listed;
+    nothing is written either way."""
+    pages = {r.get("tag_name") or "" for r in gitea.releases()}
+    return release_decision.decide(set(remote_tags(root, remote)) | pages, tag)
+
+
+def gone() -> str:
+    """The paragraph a page outside the kept set ends with once its files are gone."""
+    return f"{GONE}: {rule()}. The page stays."
+
+
+def with_gone(body: str) -> str:
+    """BODY ending with gone(), in a paragraph of its own; the rest as it was."""
+    kept = (body or "").rstrip()
+    return f"{kept}\n\n{gone()}\n" if kept else f"{gone()}\n"
+
+
+@dataclass
+class Pruned:
+    emptied: list[str] = field(default_factory=list)  # pages whose files were deleted
+    told: list[str] = field(default_factory=list)  # pages that now say their files went
+    failed: list[str] = field(default_factory=list)
+
+
+def prune(gitea: Gitea, decision: dict, *, dry_run: bool, say: Callable[[str], None],
+          warn: Callable[[str], None]) -> Pruned:
+    """The pages of the releases DECISION prunes lose their files, never the page, and say so
+    once (the module's docstring). Raises GiteaError when the pages cannot be listed, before
+    anything is written; a page that fails is warned and tallied, and the rest still go."""
+    stale = set(decision["prune"]) - set(decision["kept"])  # read() refuses both at once
+    every = gitea.releases()
+    done = Pruned()
+    for release in sorted((r for r in every if r.get("tag_name") in stale),
+                          key=lambda r: tag_key(r["tag_name"]), reverse=True):
+        tag = release["tag_name"]
+        assets = release.get("assets") or []
+        body = release.get("body") or ""
+        try:
+            for asset in assets:
+                if not dry_run:
+                    gitea.call("DELETE", f"/releases/{release['id']}/assets/{asset['id']}")
+                say(f"  {tag}: {'would delete' if dry_run else 'deleted'} {asset.get('name')} "
+                    f"({asset.get('size')} bytes); its page stays")
+            if assets:
+                done.emptied.append(tag)
+            if GONE in body or not (assets or LISTED.search(body)):
+                continue
+            if not dry_run:
+                gitea.call("PATCH", f"/releases/{release['id']}", {"body": with_gone(body)})
+            done.told.append(tag)
+            say(f"  {tag}: its page {'would say' if dry_run else 'now says'} its files are no "
+                "longer kept")
+        except GiteaError as error:
+            warn(f"{tag}: its page's files were not all deleted, or its notes not told: {error}")
+            done.failed.append(tag)
+    pages = {r.get("tag_name") for r in every if tag_key(r.get("tag_name") or "")}
+    keeping = sorted(pages - stale, key=tag_key, reverse=True)
+    say(f"{len(pages)} release page(s), every one kept; files stay on {len(keeping)} of them"
+        + (f" ({', '.join(keeping)})" if keeping else "")
+        + (f"; {'would delete' if dry_run else 'deleted'} those of {', '.join(done.emptied)}"
+           if done.emptied else "; no page outside the kept set held a file")
+        + (f"; {', '.join(done.failed)} failed (above)." if done.failed else "."))
+    return done
+
+
+# --- the command line ------------------------------------------------------------------------
+
+
+def die(message: str, code: int = 1):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr)
+
+
+def connect() -> Gitea:
+    try:
+        return Gitea(*where(os.environ))
+    except GiteaError as missing:
+        die(str(missing))
+
+
+def run_notes(args) -> None:
+    try:
+        assets = [Asset.of(Path(path)) for path in args.files]
+        commit = Commit.at(args.root, args.ref)
+        tasks = tasks_of(commit)
+    except (OSError, ValueError, GitError) as problem:
+        die(str(problem))
+    for line in problems_of(commit, tasks, args.tag):
+        warn(line)
+    text = notes(commit, tasks, tag=args.tag, assets=assets)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"    {args.out}: the notes of the {args.tag} page, \"{title(commit, args.tag)}\"")
+    else:
+        sys.stdout.buffer.write(text.encode("utf-8"))
+
+
+def run_publish(args) -> None:
+    paths = [Path(path) for path in args.files]
+    for path in paths:
+        if not path.is_file():
+            die(f"{path} is not there: scripts/arch-package or scripts/release-archive writes it.")
+    gitea = connect()
+    try:
+        commit = Commit.at(args.root, f"refs/tags/{args.tag}")
+        failed = publish(gitea, commit, args.tag, paths, say=print, warn=warn, tries=args.tries,
+                         wait=args.wait)
+    except (GiteaError, GitError, ValueError) as error:
+        die(f"the {args.tag} release page was not written: {error}")
+    if failed:
+        die(" ".join(failed))
+
+
+def run_keep(args) -> None:
+    gitea = connect()
+    try:
+        decision = keep(args.root, gitea, tag=args.tag, remote=args.remote)
+    except TooOld as refused:
+        warn(f"{refused}")  # a warning: scripts/release skips the tag and passes
+        sys.exit(REFUSED_EXIT)
+    except (GiteaError, GitError) as error:
+        die(f"the release pages or {args.remote}'s tags could not be listed, so which releases "
+            f"keep their files cannot be decided; nothing was written: {error}")
+    if args.out:
+        release_decision.write(Path(args.out), decision)
+    stale = decision["prune"]
+    print(f"Files stay on {len(decision['kept'])} release(s): {', '.join(decision['kept'])}.")
+    print(f"Once {args.tag} is out, " + (
+        f"{len(stale)} {'lose' if len(stale) > 1 else 'loses'} them, every page staying: "
+        f"{', '.join(stale)}." if stale else "no release loses its files."))
+    print(f"The rule: {decision['rule']}.")
+    if args.out:
+        print(f"    {args.out}: the decision, for scripts/release-page prune and "
+              "scripts/arch-registry --prune")
+
+
+def run_prune(args) -> None:
+    try:
+        decision = release_decision.read(Path(args.keep))
+    except ValueError as problem:
+        die(str(problem))
+    gitea = connect()
+    try:
+        done = prune(gitea, decision, dry_run=args.dry_run, say=print, warn=warn)
+    except GiteaError as error:
+        die(f"the release pages could not be listed, so none was pruned: {error}")
+    sys.exit(1 if done.failed else 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=ROOT,
+                        help="the checkout to read (default: this script's)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    made = sub.add_parser("notes", help="a page's notes")
+    made.add_argument("--tag", required=True, help="the release's tag, vX.Y.Z")
+    made.add_argument("--ref", default="HEAD", help="the commit to read (default HEAD)")
+    made.add_argument("--out", help="the file to write (default: standard output)")
+    made.add_argument("files", nargs="*", help="the files the page carries")
+
+    page = sub.add_parser("publish", help="make or update the tag's page, with its files")
+    page.add_argument("--tag", required=True, help="the release's tag, vX.Y.Z, read for the notes")
+    page.add_argument("--tries", type=int, default=TRIES,
+                      help=f"uploads of each file, at most (default {TRIES})")
+    page.add_argument("--wait", type=float, default=WAIT,
+                      help=f"seconds before reading a failed upload back, doubled after each try "
+                           f"(default {WAIT})")
+    page.add_argument("files", nargs="+", help="the pacman package and the Windows archive")
+
+    decide = sub.add_parser("keep", help="which releases keep their files once the tag is out")
+    decide.add_argument("--tag", required=True, help="the release this run makes, vX.Y.Z")
+    decide.add_argument("--remote", default="origin",
+                        help="the remote whose tags count (default origin, the release job's; "
+                             "`gitea` on a workstation)")
+    decide.add_argument("--out", help="the file the decision goes to, for prune")
+
+    cut = sub.add_parser("prune", help="delete the files of the releases outside the kept set, "
+                                       "keeping every page")
+    cut.add_argument("--keep", required=True, help="the decision `keep` wrote")
+    cut.add_argument("--dry-run", action="store_true", help="say what it would do; write nothing")
+
+    args = parser.parse_args()
+    if getattr(args, "tag", None) is not None and tag_key(args.tag) is None:
+        die(f"--tag {args.tag} is not vMAJOR.MINOR.PATCH.", 2)
+    if args.command == "publish" and (args.tries < 1 or args.wait < 0):
+        die("--tries must be at least 1 and --wait at least 0.", 2)
+    {"notes": run_notes, "publish": run_publish, "keep": run_keep,
+     "prune": run_prune}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

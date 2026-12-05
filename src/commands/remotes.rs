@@ -15,7 +15,9 @@ pub fn run_git(dir: &Path, args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("Failed to run git {}: {e}", args.join(" ")))?;
 
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim_end().to_string());
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_string());
     }
     Ok(())
 }
@@ -95,7 +97,10 @@ mod tests {
     use super::*;
 
     fn remotes(names: &[&str]) -> Vec<(String, String)> {
-        names.iter().map(|n| ((*n).to_string(), format!("https://x/{n}.git"))).collect()
+        names
+            .iter()
+            .map(|n| ((*n).to_string(), format!("https://x/{n}.git")))
+            .collect()
     }
 
     #[test]

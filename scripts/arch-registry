@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Puts git-helper's pacman package in the pkgs organization's Arch registry, and takes the versions
+of the releases outside the kept set out of it (task 0003).
+
+    scripts/arch-registry --file target/arch/git-helper-X.Y.Z-1-x86_64.pkg.tar.gz
+    scripts/arch-registry --prune target/release-keep.json [--dry-run]
+
+Run by scripts/release --upload, in a v* tag's release job (.gitea/workflows/check.yml): PUT to
+/api/packages/<PACKAGES_OWNER>/arch/<PACKAGES_OWNER> with PACKAGES_TOKEN, so `pacman -Syu` on a
+machine whose pacman.conf names that registry installs and upgrades git-helper. A rerun of the same
+tag finds the same bytes there and passes; anything else that keeps it from being there fails,
+saying why. Needs PACKAGES_OWNER (an Actions variable), PACKAGES_TOKEN (a secret) and GITEA_URL,
+or Gitea Actions' GITHUB_SERVER_URL.
+
+Copied from insomniac's scripts/arch-registry (its task 0004), itself ripcord's (its tasks 18 and
+40), itself from Clipper's scripts/lib/arch_registry.py and scripts/arch-registry.py, and adapted,
+not shared: the repositories release on their own; only the names differ. Left out, as ripcord
+leaves it: Clipper's INTERNAL_GITEA_URL, an address that skips Cloudflare for its large release
+files; git-helper's package is under 1 MB. The task numbers below (18, 40) are ripcord's, where these
+calls were read and first run.
+
+**The calls**, read in Gitea's source by Clipper (routers/api/packages/api.go and
+routers/api/packages/arch/arch.go):
+
+    PUT /api/packages/{owner}/arch/{repository}
+        the package as the body: Gitea reads its .PKGINFO, signs it with the owner's key, stores
+        it as {pkgname}-{pkgver}-{arch}.pkg.tar.{gz|xz|zst} and rebuilds the repository's
+        database. 201 stored; 400 not a package it can read (its message says why); 409 that
+        name, version and architecture is there already, in any compression; 403 a quota.
+    GET /api/packages/{owner}/arch/{repository}/{arch}/{file}
+        the file, 404 when there is none.
+    GET /api/packages/{owner}/arch/repository.key, with no token
+        the owner's signing key to anyone when the owner is public; 401 when it is private.
+    GET /api/v1/packages/{owner}?type=arch&limit=1
+        the owner's Arch packages, each with its `owner`: `type` (User, Bot or Organization) and
+        `visibility` (public, limited or private), whoever asks (services/convert/user.go).
+
+{repository} is the pacman repository's name, the [section] a pacman.conf names it by, made by
+the first upload: not a git repository. It is the owner's name, so the private org `pkgs` is
+[pkgs], the section Clipper's and ripcord's packages are already read from. A package belongs to
+its owner and is as visible as the owner is: the owner is a private org, so only its members see
+it.
+
+**The token** is PACKAGES_TOKEN, a token with the package scope from an account that may write the
+org's packages (the org's bot, pkgs-bot); the release job's own token belongs to
+mgreen/git-helper-rs and cannot. It goes in `Authorization: token ...`, which the package routes take.
+
+**The owner is checked first**: a registry anyone can read without signing in is a public owner's,
+and an owner that is not a private organization is not the one the packages belong in -- as when
+Clipper's PACKAGES_OWNER once named the bot that writes the packages, and the job filled the bot's
+own registry, [pkgs-bot], while pacman read [pkgs]. Either fails before the upload, saying what to
+set. Gitea gives an owner's type and visibility only with a package of its, so on an empty
+registry the type is read after the first upload, and a wrong one then fails naming the DELETE
+that takes the package out again.
+
+**Uploading the same package twice.** A package of one version is made once, from its tag, and the
+same bytes every time (scripts/arch-package; the toolchain is pinned by rust-toolchain.toml), so a
+409 is checked rather than taken as a failure: the stored file is downloaded and its SHA-256
+compared with this build's. The same is a rerun of the release job, and passes; different bytes
+are an error naming both, since Gitea never replaces a stored file (a person deletes it first, the
+message says how).
+
+**An upload whose answer is lost** (a timeout, a dropped connection, a 5xx such as Cloudflare's
+524) may still have been stored. So it is read back after a wait (WAIT seconds, doubled each time)
+and taken as uploaded when the stored file has this build's SHA-256; otherwise it is tried again,
+TRIES in all. Any other 4xx is Gitea refusing the upload itself and is not tried again.
+
+**--prune** deletes the package versions of the releases outside the kept set, as
+`scripts/release-page keep` decided it before anything was built (scripts/lib/release_decision.py),
+once the upload has put this release's package in: scripts/release runs it only then, and it
+refuses, deleting nothing, while the registry holds no package of the decision's own release. A
+version is matched to its release by its number, X.Y.Z-R to vX.Y.Z, and **only a version whose
+release the decision prunes is deleted**: one with no release tag, as the decision knew them, is
+never touched. And never **the newest version the registry holds**, the one pacman would install,
+even when the rule would prune it, as it would if the tags and the registry disagreed (a newer
+release whose upload failed): it is kept and said. Deleting one that is gone already (404) is taken
+as done, so two jobs pruning at once, or a rerun, pass. Every version's files are deleted, each by
+its own name; what failed is said and the rest still go.
+
+Clipper never prunes its registry, so these calls were new in ripcord. Read in Gitea's source at
+v28.4.0, the version git.matthewgreen.gg answered on 2026-11-16, and the same at v28.3.0
+(routers/api/v1/api.go, routers/api/v1/packages/package.go, routers/api/packages/api.go and
+routers/api/packages/arch/arch.go):
+
+    GET    /api/v1/packages/{owner}/arch/{name}?limit=50&page=N
+        every version of the package (ListPackageVersions), each with its `version`, pkgver-pkgrel
+    GET    /api/v1/packages/{owner}/arch/{name}/{version}/files
+        that version's files, each with its `name`, name-version-arch.pkg.tar.{gz|xz|zst}
+    DELETE /api/packages/{owner}/arch/{repository}/{name}/{version}/{architecture}
+        DeletePackageVersion, with write access: the file of that version in that repository for
+        that architecture, then the version once it has no file, then the repository's database
+        rebuilt, so pacman stops offering it; 204, or 404 when the version or the file is not
+        there. delete_url builds it from a file's name.
+
+Confirmed on the live registry without deleting anything (ripcord's task 40): the first two list
+ripcord 0.2.0-1 and its one file, ripcord-0.2.0-1-x86_64.pkg.tar.gz; a HEAD of that file in
+[pkgs] for x86_64 answers 200, the repository and architecture the DELETE looks the file up by;
+and the DELETE's address answers 404 to OPTIONS and GET, being a route for DELETE alone.
+
+Run live on 2026-11-17 by ripcord's v0.3.0 tag run (run 2262, release job 3900), the first tag
+whose run pruned: "deleted from [pkgs]" for 0.2.2-1, 0.2.1-1 and 0.2.0-1 -- said only when the
+DELETE answered success, never on a 404 -- then "ripcord in [pkgs]: 5 version(s); deleted
+0.2.2-1, 0.2.1-1, 0.2.0-1." The package list then held 0.2.3-1 and 0.3.0-1, and v0.3.1's run (job
+3914) found 3 versions and none to delete. git-helper's pruning is that code, run on git-helper's
+package alone (PACKAGE): it never lists, nor deletes, another package's versions.
+
+Standard library only. Tested against a fake registry by scripts/tests/test_arch_registry.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+# The rule and the decision, from scripts/lib; no bytecode left beside them, as the gate's -B.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import release_decision  # noqa: E402
+from release_versions import tag_key  # noqa: E402
+
+TOKEN = "PACKAGES_TOKEN"
+OWNER = "PACKAGES_OWNER"
+PACKAGE = "git-helper"  # the package --prune takes versions of
+TRIES = 3
+WAIT = 30
+CHUNK = 1 << 20
+
+USER_AGENT = "git-helper-release/1.0 (+https://git.matthewgreen.gg/mgreen/git-helper-rs)"
+
+# Gitea's own rule for a user or org name (models/user: alphanumerics, dash, underscore, dot,
+# starting and ending with an alphanumeric), so the name goes into a URL as it is.
+_NAME = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\Z")
+# makepkg's file name, which is also how Gitea stores it: name-pkgver-pkgrel-arch.pkg.tar.ext.
+_FILE = re.compile(r"\A(?P<name>.+)-(?P<ver>[^-]+)-(?P<rel>[^-]+)-(?P<arch>[^-]+)"
+                   r"\.pkg\.tar\.(?:gz|xz|zst)\Z")
+# A version as git-helper's packages carry it, pkgver-pkgrel: the release's tag without its v, then
+# scripts/arch-package's pkgrel. No epoch.
+_VERSION = re.compile(r"\A(?P<ver>\d+\.\d+\.\d+)-(?P<rel>[1-9]\d*)\Z")
+
+_SETTINGS = "in Gitea, the git-helper-rs repository's Settings, Actions"
+MISSING = {
+    TOKEN: f"{TOKEN} is not set: {_SETTINGS}, Secrets, a token with the package: Read and Write "
+           "scope from an account that may write the pkgs org's packages (its bot, pkgs-bot, "
+           "whose token Clipper's repository holds too).",
+    OWNER: f"{OWNER} is not set: {_SETTINGS}, Variables, the name of the private organization "
+           "git-helper's pacman packages go to: pkgs.",
+}
+REFUSED = {
+    401: f". Gitea did not accept {TOKEN}: the token is wrong or has expired.",
+    403: f". Gitea refused {TOKEN} for that call: it needs the package: Read and Write scope, "
+         "from an account in a team of the org that may write packages (or a quota is full, as "
+         "its message says).",
+}
+
+
+class GiteaError(Exception):
+    """A call Gitea answered with an error (status is its HTTP status), or one that did not
+    reach it (status 0)."""
+
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+class Registry:
+    """One owner's Arch registry: the pacman repository of the same name."""
+
+    def __init__(self, server: str, owner: str, token: str):
+        self.server = server.rstrip("/")
+        self.base = f"{self.server}/api/packages/{owner}/arch/{owner}"
+        self.owner = owner
+        self.token = token
+
+    def _open(self, method: str, url: str, data=None, length: int | None = None,
+              signed: bool = True):
+        request = urllib.request.Request(url, data=data, method=method)
+        if signed:
+            request.add_header("Authorization", f"token {self.token}")
+        request.add_header("User-Agent", USER_AGENT)
+        if length is not None:
+            request.add_header("Content-Type", "application/octet-stream")
+            request.add_header("Content-Length", str(length))
+        try:
+            return urllib.request.urlopen(request, timeout=600)
+        except urllib.error.HTTPError as error:
+            with error:
+                detail = error.read().decode(errors="replace").strip()
+            reason = f" {error.reason}" if error.reason else ""
+            raise GiteaError(f"{method} {url} answered {error.code}{reason}: "
+                             f"{detail[:500]}{REFUSED.get(error.code, '')}", error.code) from None
+        except OSError as error:  # URLError, a timeout, a connection dropped before the answer
+            raise GiteaError(f"{method} {url} did not reach the server: "
+                             f"{getattr(error, 'reason', error)}") from None
+
+    def put(self, path: Path) -> None:
+        """Uploads PATH; raises GiteaError with Gitea's status."""
+        with open(path, "rb") as body:
+            try:
+                with self._open("PUT", self.base, body, path.stat().st_size) as answer:
+                    answer.read()
+            except http.client.HTTPException as error:  # an answer cut off partway
+                raise GiteaError(f"PUT {self.base} got no whole answer from the server: "
+                                 f"{type(error).__name__} {error}") from None
+
+    def key_url(self) -> str:
+        """The owner's signing key, which its registry serves to whoever may read it."""
+        return f"{self.server}/api/packages/{self.owner}/arch/repository.key"
+
+    def readable_without_signing_in(self) -> bool:
+        """Whether anyone may read the registry: its key, asked for with no token. A public
+        owner's answers 200; a private one's 401 (or 403, or 404 where Gitea hides the owner)."""
+        try:
+            with self._open("GET", self.key_url(), signed=False) as answer:
+                answer.read()
+        except GiteaError as error:
+            if error.status in (401, 403, 404):
+                return False
+            raise
+        return True
+
+    def owner_account(self) -> dict | None:
+        """The owner as Gitea gives it with an Arch package of its (type, visibility), or None
+        while it holds none."""
+        url = f"{self.server}/api/v1/packages/{self.owner}?type=arch&limit=1"
+        with self._open("GET", url) as answer:
+            listed = json.loads(answer.read() or b"[]")
+        return (listed[0].get("owner") or {}) if listed else None
+
+    @staticmethod
+    def parts(name: str) -> re.Match:
+        found = _FILE.match(name)
+        if not found:
+            raise ValueError(f"{name} is not a pacman package's file name "
+                             "(name-version-release-arch.pkg.tar.gz)")
+        return found
+
+    def file_url(self, name: str) -> str:
+        """Where the registry serves the file NAME."""
+        return f"{self.base}/{self.parts(name)['arch']}/{urllib.parse.quote(name)}"
+
+    def delete_url(self, name: str) -> str:
+        """What a DELETE removes the package of the file NAME at (Gitea's DeletePackageVersion)."""
+        found = self.parts(name)
+        return f"{self.base}/{found['name']}/{found['ver']}-{found['rel']}/{found['arch']}"
+
+    def stored_sha256(self, name: str) -> str | None:
+        """The SHA-256 of the file NAME the registry holds, or None when it holds none."""
+        url = self.file_url(name)
+        digest = hashlib.sha256()
+        try:
+            with self._open("GET", url) as answer:
+                while chunk := answer.read(CHUNK):
+                    digest.update(chunk)
+        except GiteaError as error:
+            if error.status == 404:
+                return None
+            raise
+        except http.client.HTTPException as error:
+            raise GiteaError(f"GET {url} got no whole answer from the server: "
+                             f"{type(error).__name__} {error}") from None
+        return digest.hexdigest()
+
+    def _json(self, url: str):
+        try:
+            with self._open("GET", url) as answer:
+                return json.loads(answer.read() or b"null")
+        except http.client.HTTPException as error:
+            raise GiteaError(f"GET {url} got no whole answer from the server: "
+                             f"{type(error).__name__} {error}") from None
+
+    def versions(self, name: str) -> list[str]:
+        """Every version of the package NAME the owner holds, page by page until an empty one;
+        none when it holds no such package (404)."""
+        found, page = [], 1
+        while True:
+            url = (f"{self.server}/api/v1/packages/{self.owner}/arch/{urllib.parse.quote(name)}"
+                   f"?limit=50&page={page}")
+            try:
+                batch = self._json(url) or []
+            except GiteaError as error:
+                if error.status == 404:
+                    return found
+                raise
+            if not batch:
+                return found
+            found.extend(str(p.get("version")) for p in batch)
+            page += 1
+
+    def files(self, name: str, version: str) -> list[str]:
+        """The names of the files of the package NAME's VERSION."""
+        url = (f"{self.server}/api/v1/packages/{self.owner}/arch/{urllib.parse.quote(name)}/"
+               f"{urllib.parse.quote(version)}/files")
+        return [str(f.get("name")) for f in self._json(url) or []]
+
+    def delete(self, name: str) -> bool:
+        """Deletes the package of the file NAME (delete_url); False when it was not there (404)."""
+        try:
+            with self._open("DELETE", self.delete_url(name)) as answer:
+                answer.read()
+        except GiteaError as error:
+            if error.status == 404:
+                return False
+            raise
+        except http.client.HTTPException as error:
+            raise GiteaError(f"DELETE {self.delete_url(name)} got no whole answer from the "
+                             f"server: {type(error).__name__} {error}") from None
+        return True
+
+
+def settings(env) -> tuple[str, str, str]:
+    """(server, owner, token) from the environment, or a GiteaError naming what is missing and
+    where to set it. The server is GITEA_URL, else GITHUB_SERVER_URL, which Gitea Actions sets
+    under GitHub's name."""
+    for name in (OWNER, TOKEN):
+        if not (env.get(name) or "").strip():
+            raise GiteaError(MISSING[name])
+    owner = env[OWNER].strip()
+    if not _NAME.match(owner):
+        raise GiteaError(f"{OWNER} is {owner!r}, which is not a Gitea organization's name.")
+    server = env.get("GITEA_URL") or env.get("GITHUB_SERVER_URL")
+    if not server:
+        raise GiteaError("set GITEA_URL, e.g. https://git.matthewgreen.gg")
+    return server.rstrip("/"), owner, env[TOKEN].strip()
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_owner(registry: Registry) -> bool:
+    """Refuses an owner whose registry is not a private organization's, with a GiteaError saying
+    what to set. Returns whether its type could be read: not while it holds no package, since
+    Gitea gives it only with one."""
+    owner = registry.owner
+    set_it = f"Set {OWNER} to the private organization's name ({_SETTINGS}, Variables)."
+    if registry.readable_without_signing_in():
+        raise GiteaError(f"{owner}'s Arch registry answers without signing in (GET "
+                         f"{registry.key_url()} with no token answered 200), so its packages "
+                         f"would be public; they belong in a private organization. {set_it}")
+    account = registry.owner_account()
+    if account is None:
+        return False
+    kind = account.get("type") or "unknown"
+    if kind != "Organization":
+        raise GiteaError(f"{OWNER} is {owner}, a {kind.lower()} account, not an organization: "
+                         f"the package would go to {owner}'s own registry, [{owner}], not to the "
+                         f"private organization's that pacman reads git-helper from. A bot account "
+                         f"writes there as a member of one of its teams. {set_it}")
+    visibility = account.get("visibility") or "unknown"
+    if visibility != "private":
+        raise GiteaError(f"{owner} is a {visibility} organization, not a private one, so more "
+                         f"than its members would read its packages. Make it private (its "
+                         f"Settings, Visibility), or: {set_it}")
+    return True
+
+
+def publish(registry: Registry, path: Path, say=print, tries: int = TRIES, wait: float = WAIT,
+            sleep=time.sleep) -> str:
+    """Puts the package PATH in REGISTRY, once its owner is checked; returns "published" or
+    "there already" (the same bytes, a rerun), and raises GiteaError when the owner is not a
+    private organization or the package is not there with this build's bytes in the end."""
+    known = check_owner(registry)
+    say(f"  {registry.owner}: " + ("a private organization, its registry not readable without "
+                                   "signing in." if known else
+                                   "its registry not readable without signing in; whether it is "
+                                   "an organization is read once it holds this package."))
+    result = _upload(registry, path, say, tries, wait, sleep)
+    if not known:
+        try:
+            check_owner(registry)
+        except GiteaError as error:
+            raise GiteaError(f"{error} The package is in [{registry.owner}] now: take it out "
+                             f"(curl -X DELETE -H 'Authorization: token ...' "
+                             f"{registry.delete_url(path.name)}) and re-run the release job.",
+                             error.status) from None
+        say(f"  {registry.owner}: a private organization.")
+    return result
+
+
+def _upload(registry: Registry, path: Path, say, tries: int, wait: float, sleep) -> str:
+    """The upload itself: "published" or "there already", or a GiteaError (publish())."""
+    name = path.name
+    ours = sha256(path)
+    where = f"{registry.owner}'s Arch registry ([{registry.owner}])"
+    for attempt in range(1, tries + 1):
+        try:
+            registry.put(path)
+            say(f"  {name}: uploaded to {where}, SHA-256 {ours}.")
+            return "published"
+        except GiteaError as error:
+            if error.status == 409:
+                stored = registry.stored_sha256(name)
+                if stored == ours:
+                    say(f"  {name}: {where} holds it already, the same bytes (SHA-256 {ours}): "
+                        "a rerun, nothing to do.")
+                    return "there already"
+                raise GiteaError(
+                    f"{name} is in {where} already with other bytes (SHA-256 {stored}; this "
+                    f"build's is {ours}). Gitea never replaces a stored package: to publish this "
+                    f"one, delete that one first (curl -X DELETE -H 'Authorization: token ...' "
+                    f"{registry.delete_url(name)}) and re-run the release job.", 409) from None
+            if error.status != 0 and error.status < 500:
+                raise
+            say(f"  {name}: try {attempt} of {tries} failed: {error}")
+            if attempt == tries:
+                raise
+            pause = wait * 2 ** (attempt - 1)
+            say(f"  {name}: reading the registry in {pause:g} s, in case Gitea stored it anyway.")
+            sleep(pause)
+            try:
+                stored = registry.stored_sha256(name)
+            except GiteaError as unread:
+                say(f"  {name}: could not read it back: {unread}")
+                stored = None
+            if stored == ours:
+                say(f"  {name}: Gitea stored it after all (SHA-256 {ours}).")
+                return "published"
+            say(f"  {name}: not there; trying again.")
+    raise AssertionError("unreachable")
+
+
+def release_of(version: str) -> str | None:
+    """The release tag a package version belongs to (0.2.1-1 to v0.2.1), or None for a version
+    that is not one of git-helper's release builds."""
+    found = _VERSION.match(version)
+    tag = f"v{found['ver']}" if found else None
+    return tag if tag and tag_key(tag) is not None else None
+
+
+def order(version: str) -> tuple:
+    """A release build's version to sort by, as pacman's vercmp orders them: the release's
+    numbers, then the pkgrel."""
+    return (tag_key(release_of(version)), int(_VERSION.match(version)["rel"]))
+
+
+def prune(registry: Registry, decision: dict, *, dry_run: bool = False, say=print) -> list[str]:
+    """Deletes the versions of PACKAGE whose release DECISION prunes (the module's docstring,
+    --prune) and answers what failed, one line each. Raises GiteaError, before anything is
+    deleted, when the versions cannot be listed or none is of the decision's own release."""
+    tag = decision["tag"]
+    stale = set(decision["prune"]) - set(decision["kept"])  # read() refuses both at once
+    where = f"[{registry.owner}]"
+    held = registry.versions(PACKAGE)
+    builds = sorted((v for v in held if release_of(v)), key=order, reverse=True)
+    if not any(release_of(v) == tag for v in builds):
+        raise GiteaError(f"{where} holds no {PACKAGE} package of {tag}, the release this run "
+                         f"makes ({', '.join(held) or 'none at all'}), so nothing was deleted "
+                         "from it: it is pruned only once this release's package is in it.")
+    newest = builds[0]
+    deleted, failed = [], []
+    for version in builds:
+        release = release_of(version)
+        if release not in stale:
+            continue
+        if version == newest:
+            say(f"  {PACKAGE} {version}: kept, though the rule prunes {release}: it is the newest "
+                f"version {where} holds, the one pacman installs.")
+            continue
+        try:
+            names = registry.files(PACKAGE, version)
+            for name in names:
+                found = Registry.parts(name)
+                if found["name"] != PACKAGE or f"{found['ver']}-{found['rel']}" != version:
+                    raise ValueError(f"Gitea lists {name} as a file of {PACKAGE} {version}")
+            for name in names:
+                if dry_run:
+                    say(f"  {name}: would be deleted from {where} ({release} is pruned).")
+                elif registry.delete(name):
+                    say(f"  {name}: deleted from {where} ({release} is pruned).")
+                else:
+                    say(f"  {name}: gone from {where} already.")
+            deleted.append(version)
+        except (GiteaError, ValueError) as error:
+            failed.append(f"{PACKAGE} {version} was not deleted from {where}: {error}")
+            say(f"  {failed[-1]}")
+    others = [v for v in held if not release_of(v)]
+    say(f"{PACKAGE} in {where}: {len(held)} version(s); "
+        + (f"{'would delete' if dry_run else 'deleted'} {', '.join(deleted)}" if deleted
+           else "none to delete")
+        + (f"; never touched, being no release's build: {', '.join(others)}" if others else "")
+        + (f"; {len(failed)} failed (above)." if failed else "."))
+    return failed
+
+
+def main_env(path: Path, env=None, say=print) -> str:
+    """publish() with the registry the environment names (settings())."""
+    server, owner, token = settings(os.environ if env is None else env)
+    return publish(Registry(server, owner, token), path, say=say)
+
+
+def main_prune(path: Path, dry_run: bool, env=None, say=print) -> list[str]:
+    """prune() with the decision at PATH and the registry the environment names."""
+    decision = release_decision.read(path)
+    server, owner, token = settings(os.environ if env is None else env)
+    return prune(Registry(server, owner, token), decision, dry_run=dry_run, say=say)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    what = parser.add_mutually_exclusive_group(required=True)
+    what.add_argument("--file", type=Path, help="the package scripts/arch-package wrote")
+    what.add_argument("--prune", type=Path, metavar="DECISION",
+                      help="delete the versions of the releases DECISION (scripts/release-page "
+                           "keep's) prunes; nothing is uploaded")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --prune: say what would be deleted; delete nothing")
+    args = parser.parse_args()
+    if args.dry_run and not args.prune:
+        parser.error("--dry-run goes with --prune")
+    if args.prune:
+        try:
+            failed = main_prune(args.prune, args.dry_run)
+        except (GiteaError, ValueError) as problem:
+            sys.exit(f"error: the registry was not pruned: {problem}")
+        if failed:
+            sys.exit(f"error: {' '.join(failed)}")
+        return
+    if not args.file.is_file():
+        sys.exit(f"error: {args.file} is not there: scripts/arch-package writes it.")
+    try:
+        main_env(args.file)
+    except (GiteaError, ValueError) as problem:
+        sys.exit(f"error: the pacman package did not go to the registry: {problem}")
+
+
+if __name__ == "__main__":
+    main()

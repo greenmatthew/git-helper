@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# git-helper on Windows, from WSL (task 0003): cross-builds git-helper.exe here and puts it where
+# Windows runs it from, in place of the `cargo install` through powershell.exe that the Justfile's
+# install-windows used to run.
+#
+#   scripts/install-windows               build, then copy it to
+#                                         %LOCALAPPDATA%\Programs\git-helper\git-helper.exe
+#   scripts/install-windows --uninstall   delete it from there
+#   scripts/install-windows --exe FILE    copy FILE rather than building (the tests)
+#
+# Run by `just install-windows` and `just uninstall-windows`. An update is the same command at a
+# newer checkout: the copy replaces the one there. Windows needs nothing installed: no Rust, no
+# cargo. A machine without WSL takes the same exe from a release page's Windows archive
+# (git-helper-X.Y.Z-x86_64-pc-windows-gnu.zip, scripts/release-archive).
+#
+#   1. The build: `cargo build --release --locked --target x86_64-pc-windows-gnu`, which needs the
+#      target's standard library and MinGW-w64's linker (scripts/release-archive --check says
+#      which is missing, and how to get it). The exe is the one the release archive holds.
+#   2. The copy, into %LOCALAPPDATA%\Programs\git-helper, the folder Windows gives a user's own
+#      programs, asked of Windows itself (scripts/lib/wsl.sh). Copying over a git-helper.exe that
+#      is running fails, and says so.
+#   3. PATH: whether that folder is on the user's PATH, as Windows keeps it. When it is not, the
+#      one thing to do by hand is said: this never rewrites PATH, since rewriting it from a script
+#      flattens its %VARIABLE% entries.
+#   4. The old copy: `cargo install` put git-helper.exe in %USERPROFILE%\.cargo\bin, which may
+#      come first on PATH and run instead; when it is there, how to remove it is said.
+#
+# Modelled on Clipper's scripts/publish.sh (its copy_to_windows) and scripts/lib/wsl.sh. Tested by
+# scripts/tests/test_install_windows.py, against stand-ins for cmd.exe, powershell.exe and
+# wslpath.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# shellcheck source=lib/wsl.sh
+. scripts/lib/wsl.sh
+
+TARGET=x86_64-pc-windows-gnu
+EXE=git-helper.exe
+
+usage() {
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+die() {
+    printf '%s\n' "$@" >&2
+    exit 1
+}
+
+uninstall=0
+exe=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --uninstall) uninstall=1 ;;
+        --exe) [ $# -ge 2 ] || { usage >&2; exit 2; }; exe="$2"; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+is_wsl || die "error: this is not WSL (WSL_DISTRO_NAME is not set), so there is no Windows to" \
+              "       install to. On Windows itself, take git-helper.exe from a release page's" \
+              "       Windows archive, git-helper-X.Y.Z-$TARGET.zip."
+
+folder="$(windows_folder LOCALAPPDATA)/Programs/git-helper"
+shown="$(wslpath -w "$folder")"
+
+if [ "$uninstall" -eq 1 ]; then
+    if [ -f "$folder/$EXE" ]; then
+        rm -f "$folder/$EXE" \
+            || die "error: could not delete $shown\\$EXE. Is git-helper running on Windows?"
+        rmdir "$folder" 2>/dev/null || true
+        echo "Deleted $shown\\$EXE."
+    else
+        echo "No $EXE in $shown: nothing to delete."
+    fi
+    exit 0
+fi
+
+# --- 1. the build ---------------------------------------------------------------------------
+if [ -z "$exe" ]; then
+    lacking="$(./scripts/release-archive --check 2>&1)" \
+        || die "error: git-helper.exe cannot be built here:" "$lacking"
+    echo "==> Building git-helper.exe ($TARGET)"
+    cargo build --release --locked --target "$TARGET"
+    target_dir="$(cargo metadata --no-deps --format-version 1 \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+    exe="$target_dir/$TARGET/release/$EXE"
+fi
+[ -f "$exe" ] || die "error: $exe is not there."
+
+# --- 2. the copy ----------------------------------------------------------------------------
+mkdir -p "$folder"
+cp -f "$exe" "$folder/$EXE" \
+    || die "error: could not copy $EXE to $shown. Is git-helper running on Windows? Let it" \
+           "       finish, then run this again."
+echo "Installed $shown\\$EXE ($(./scripts/version))."
+
+# --- 3. PATH --------------------------------------------------------------------------------
+user_path="$(windows_user_path)" || die "error: could not read your Windows PATH (above)."
+on_path=0
+IFS=';' read -r -a entries <<< "$user_path"
+for entry in "${entries[@]}"; do
+    entry="${entry%\\}"
+    if [ "${entry,,}" = "${shown,,}" ]; then
+        on_path=1
+    fi
+done
+if [ "$on_path" -eq 1 ]; then
+    echo "It is on your PATH: a new terminal on Windows runs it as git-helper."
+else
+    printf '%s\n' "" \
+        "Its folder is not on your PATH yet, so Windows will not find it by name. Once, on" \
+        "Windows: run  rundll32.exe sysdm.cpl,EditEnvironmentVariables  (or search for \"Edit" \
+        "environment variables for your account\"), select Path, Edit, New, and paste:" \
+        "    $shown" \
+        "then open a new terminal. Updates need nothing more."
+fi
+
+# --- 4. the old copy ------------------------------------------------------------------------
+old="$(windows_folder USERPROFILE)/.cargo/bin/$EXE"
+if [ -f "$old" ]; then
+    printf '%s\n' "" \
+        "warning: the git-helper.exe that cargo install put in $(wslpath -w "$old") is still" \
+        "         there, and Windows runs whichever comes first on PATH. Remove it once: in" \
+        "         PowerShell, cargo uninstall git-helper (or delete the file)." >&2
+fi
