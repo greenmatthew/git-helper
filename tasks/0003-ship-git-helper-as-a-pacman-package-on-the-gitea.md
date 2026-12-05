@@ -14,7 +14,7 @@ reporter: matthew-green
 via: claude-opus-5-5
 session: https://claude.ai/code/session_016hMhGEZuyrK9JtGqEEifoZ
 created: 2026-12-05T16:28:55-06:00
-updated: 2026-12-05T17:24:36-06:00
+updated: 2026-12-05T17:42:19-06:00
 started: 2026-12-05T16:58:22-06:00
 history:
   - 2026-12-05T16:58 backlog -> in-progress  claude-opus-5-5  session_016hMhGEZuyrK9JtGqEEifoZ
@@ -66,3 +66,4 @@ What was built, from the manager's precedent (clipper): each release page carrie
 - Verified here: `just check` passes (also the script tests under Python 3.12, older than CI's 3.13); `just package` builds git-helper-0.3.0-1-x86_64.pkg.tar.gz and, without MinGW-w64, says the Windows zip was skipped and why; `pacman -Qip` reads it (Depends On: git>=2.55.0 glibc libgcc; Licenses: MIT), and `fakeroot pacman -U --root <scratch> --nodeps` installed it into a scratch root where `pacman -Qkk` found 0 altered files and the installed binary printed `git-helper 0.3.0`.
 - Not verified here: the Windows exe itself has never been linked. This machine has no MinGW-w64 linker (and no root to install one); the gate's `cargo clippy --target x86_64-pc-windows-gnu` compiles everything but the link. The first link is the v0.3.0 tag's release job, on Debian's gcc-mingw-w64-x86-64; it builds before anything is uploaded, so a failure there sends nothing. Boxes 2 and 4 are ticked on the pipeline and its fake-Gitea tests: v0.3.0's tag run, which the manager pushes and checks, is their first live run.
 - Also in this commit: the gate's clippy -D warnings needed main.rs's collapsible ifs and `unwrap_or_default` rewritten and a closure in clone.rs's tests; `cargo fmt` reformatted src/ (no behaviour change); rust-toolchain.toml pins 1.97.1 (insomniac's, whose rust:1.97.1 image is proven), with `rust-version` in Cargo.toml and the CI image. Version 0.2.0 -> 0.3.0 (new behaviour: the package).
+- The owner, 2026-12-05: "I am using CachyOS now... so I literally cannot test the windows install rn... I'll have to test it on my work laptop later." `## Waiting on you` rewritten for the work laptop: the release page's zip, no WSL. Meanwhile the v0.3.0 and v0.3.1 release runs built the Windows zip in CI (Debian's gcc-mingw-w64), so the exe links; it has not yet been run on Windows.
